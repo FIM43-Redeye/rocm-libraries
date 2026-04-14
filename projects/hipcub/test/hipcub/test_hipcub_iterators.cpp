@@ -35,6 +35,7 @@
 #include <hipcub/util_allocator.hpp>
 
 #include "common_test_header.hpp"
+#include "test_utils_controller.hpp"
 
 hipcub::CachingDeviceAllocator  g_allocator;
 
@@ -52,7 +53,7 @@ struct IteratorParams
 };
 
 template<class Params>
-class HipcubIteratorTests : public ::testing::Test
+class HipcubIteratorTests : public test_controller::ControlledTest
 {
     public:
     using input_type = typename Params::input_type;

@@ -28,6 +28,7 @@
  ******************************************************************************/
 
 #include "common_test_header.hpp"
+#include "test_utils_controller.hpp"
 
 #include "hipcub/util_allocator.hpp"
 #include <cstdlib>
@@ -57,7 +58,10 @@ void EmptyKernel()
 
 // Hipified test/test_allocator.cu
 
-TEST(HipcubCachingDeviceAllocatorTests, Test1)
+class HipcubCachingDeviceAllocatorTests : public test_controller::ControlledTest
+{};
+
+TEST_F(HipcubCachingDeviceAllocatorTests, Test1)
 {
 
     // This test is very timing sensitive. Valgrind and ASAN slow down
