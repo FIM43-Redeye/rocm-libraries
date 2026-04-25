@@ -5,6 +5,7 @@
 
 #include "ck_tile/core/config.hpp"
 #include "ck_tile/core/numeric/numeric.hpp"
+#include "ck_tile/core/numeric/type_convert.hpp"
 #include "ck_tile/core/utility/bit_cast.hpp"
 
 #include <cmath>
@@ -228,6 +229,9 @@ tf32_t log(tf32_t x) { return static_cast<tf32_t>(__logf(static_cast<float>(x)))
 CK_TILE_HOST_DEVICE tf32_t float_to_tf32(float x) { return static_cast<tf32_t>(x); }
 
 CK_TILE_HOST_DEVICE float tf32_to_float(tf32_t x) { return static_cast<float>(x); }
+
+CK_TILE_TYPE_CONVERT(float, float, tf32_t, tf32)
+CK_TILE_TYPE_CONVERT(tf32_t, tf32, float, float)
 #endif
 
 } // namespace ck_tile
