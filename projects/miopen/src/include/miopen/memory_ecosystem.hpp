@@ -99,6 +99,7 @@ struct MemoryEcosystem
                                const std::vector<size_t>& vram_blocks,
                                const size_t reserved_bytes = 0)
     {
+        return true;    // TRJS disable mem eco
         if(reserved_bytes > info.shared_ram)
             return false;
 

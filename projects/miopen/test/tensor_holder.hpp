@@ -163,6 +163,7 @@ struct tensor
     template <class X>
     tensor(const std::vector<X>& dims) : desc(miopen_type<T>{}, dims), data(desc.GetElementSpace())
     {
+        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
     template <class X>
@@ -201,6 +202,8 @@ struct tensor
     }
 
     tensor(std::size_t n) : desc(miopen_type<T>{}, {n}), data(n) {}
+
+    ~tensor() { MIOPEN_LOG_E("tensor freeing " << desc.GetNumBytes() << " bytes."); }
 
     tensor(miopen::TensorDescriptor rhs) : desc(std::move(rhs))
     {
