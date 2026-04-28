@@ -210,7 +210,7 @@ struct tensor
     tensor(std::size_t n) : desc(miopen_type<T>{}, {n}), data(n) {        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
 }
 
-    ~tensor() { MIOPEN_LOG_E("tensor freeing " << desc.GetNumBytes() << " bytes."); }
+    ~tensor() { if(desc.GetNumBytes() > 8) MIOPEN_LOG_E("tensor freeing " << desc.GetNumBytes() << " bytes."); }
 
     tensor(miopen::TensorDescriptor rhs) : desc(std::move(rhs))
     {
