@@ -77,14 +77,14 @@ std::size_t GetAvailableMemory()
 void* default_allocator(void*, size_t sz)
 {
     const auto available = GetAvailableMemory();
-    MIOPEN_LOG_E("GetAvailableMemory " << available);   // TRJS I2
+    MIOPEN_LOG_X("GetAvailableMemory " << available);   // TRJS I2
     if(sz > available)
         MIOPEN_LOG_I("GetAvailableMemory reports unsufficient memory to allocate " << sz);
     void* ptr;
     const auto status = hipMalloc(&ptr, sz);
     if(status == hipSuccess)
     {
-        MIOPEN_LOG_E("hipMalloc " << sz << " at " << ptr << " Ok");   // TRJS I2
+        MIOPEN_LOG_X("hipMalloc " << sz << " at " << ptr << " Ok");   // TRJS I2
         return ptr;
     }
     const auto status_host = hipHostMalloc(&ptr, sz);
@@ -109,7 +109,7 @@ void default_deallocator(void*, void* mem)
     size_t size = 0;
     auto status = hipMemPtrGetInfo(mem, &size);
     if(status != hipSuccess)
-        MIOPEN_LOG_E("hipMemPtrGetInfo at " << mem << " status: " << status);   // TRJS W
+        MIOPEN_LOG_X("hipMemPtrGetInfo at " << mem << " status: " << status);   // TRJS W
     status = hipFree(mem);
     if(status != hipSuccess)
     {
@@ -117,7 +117,7 @@ void default_deallocator(void*, void* mem)
                                 "hipFree " + std::to_string(size) + " at " + to_string(mem));
     }
     else
-        MIOPEN_LOG_E("hipFree " << size << " at " << mem << " Ok");    // TRJS I2
+        MIOPEN_LOG_X("hipFree " << size << " at " << mem << " Ok");    // TRJS I2
 }
 
 } // namespace

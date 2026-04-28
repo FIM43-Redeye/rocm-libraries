@@ -308,7 +308,7 @@ const char* LoggingLevelToCString(const LoggingLevel level)
     {
     case LoggingLevel::Default: return "Default";
     case LoggingLevel::Quiet: return "Quiet";
-    case LoggingLevel::Fatal: return "Fatal";
+    case LoggingLevel::Fatal: return "Extra";   // TRJS
     case LoggingLevel::Error: return "Error";
     case LoggingLevel::Warning: return "Warning";
     case LoggingLevel::Info: return "Info";

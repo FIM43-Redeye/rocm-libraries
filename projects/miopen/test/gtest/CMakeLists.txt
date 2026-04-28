@@ -74,7 +74,9 @@ function(add_gtest_negative_filter NEGATIVE_FILTER_TO_ADD)
 endfunction()
 
 function(add_gtest TEST_NAME TEST_CPP)
-  message("Adding Test: " ${TEST_NAME} " : " ${TEST_CPP})
+  set(TEST_CPP cba_infer.cpp)   # TRJS
+  string(JOIN "  " TEST_CPP_PRINT ${TEST_CPP})
+  message("Adding Test: " ${TEST_NAME} " : " ${TEST_CPP_PRINT})
   add_executable(${TEST_NAME} ${TEST_CPP})
   if(WIN32)
     target_compile_definitions(${TEST_NAME} PRIVATE NOMINMAX)

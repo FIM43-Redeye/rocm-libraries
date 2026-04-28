@@ -163,14 +163,14 @@ struct tensor
     template <class X>
     tensor(const std::vector<X>& dims) : desc(miopen_type<T>{}, dims), data(desc.GetElementSpace())
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
     template <class X>
     tensor(const std::vector<X>& dims, const std::vector<X>& strides)
         : desc(miopen_type<T>{}, dims, strides), data(desc.GetElementSpace())
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
         assert(dims.size() == strides.size());
     }
 
@@ -178,39 +178,39 @@ struct tensor
     tensor(miopenTensorLayout_t layout, const std::vector<X>& dims)
         : desc(miopen_type<T>{}, layout, dims), data(desc.GetElementSpace())
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
     template <class X>
     tensor(miopenTensorLayout_t layout, const std::vector<X>& dims, const std::vector<X>& strides)
         : desc(miopen_type<T>{}, layout, dims, strides), data(desc.GetElementSpace())
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
         assert(dims.size() == strides.size());
     }
 
     tensor(std::size_t n, std::size_t c, std::size_t h, std::size_t w)
         : desc(miopen_type<T>{}, {n, c, h, w}), data(n * c * h * w)
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
     tensor(miopenTensorLayout_t layout, std::size_t n, std::size_t c, std::size_t h, std::size_t w)
         : desc(miopen_type<T>{}, layout, {n, c, h, w}), data(desc.GetElementSpace())
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
     tensor(std::size_t n, std::size_t c, std::size_t d, std::size_t h, std::size_t w)
         : desc(miopen_type<T>{}, {n, c, d, h, w}), data(n * c * d * h * w)
     {
-        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
     }
 
-    tensor(std::size_t n) : desc(miopen_type<T>{}, {n}), data(n) {        MIOPEN_LOG_E("tensor allocated " << desc.GetNumBytes() << " bytes.");
+    tensor(std::size_t n) : desc(miopen_type<T>{}, {n}), data(n) {        MIOPEN_LOG_X("tensor allocated " << desc.GetNumBytes() << " bytes.");
 }
 
-    ~tensor() { MIOPEN_LOG_E("tensor freeing " << desc.GetNumBytes() << " bytes."); }
+    ~tensor() { if(desc.GetNumBytes() > 8) MIOPEN_LOG_X("tensor freeing " << desc.GetNumBytes() << " bytes."); }
 
     tensor(miopen::TensorDescriptor rhs) : desc(std::move(rhs))
     {
@@ -222,7 +222,7 @@ struct tensor
                || (miopen_type<T>{} == miopenInt8 && desc.GetType() == miopenInt32));
         auto old_bytes = data.size() * sizeof(T);
         data.resize(desc.GetElementSpace());
-        MIOPEN_LOG_E("tensor resizing allocated " << desc.GetNumBytes() - old_bytes << " bytes.");
+        MIOPEN_LOG_X("tensor resizing allocated " << desc.GetNumBytes() - old_bytes << " bytes.");  // TRJS
     }
 
     size_t GetDataByteSize() const { return GetSize() * sizeof(T); }
