@@ -410,7 +410,7 @@ MIOPEN_INTERNALS_EXPORT void LogXQCustomImpl(LoggingLevel level,
 #define MIOPEN_LOG(level, ...) MIOPEN_LOG_XQ_(level, false, MIOPEN_GET_FN_NAME, __VA_ARGS__)
 #define MIOPEN_LOG_NQ_(level, ...) MIOPEN_LOG_XQ_(level, true, MIOPEN_GET_FN_NAME, __VA_ARGS__)
 
-#define MIOPEN_LOG_F(...) MIOPEN_LOG(miopen::LoggingLevel::Fatal, __VA_ARGS__)
+#define MIOPEN_LOG_X(...) MIOPEN_LOG(miopen::LoggingLevel::Fatal, __VA_ARGS__)
 #define MIOPEN_LOG_E(...) MIOPEN_LOG(miopen::LoggingLevel::Error, __VA_ARGS__)
 #define MIOPEN_LOG_E_FROM(from, ...) \
     MIOPEN_LOG_XQ_(miopen::LoggingLevel::Error, false, from, __VA_ARGS__)
