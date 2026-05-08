@@ -3,7 +3,7 @@
 
 // Fake plugin (RFC 0008): implements ONLY the standard execute entry.
 // Reports `apiVersionWithoutTweak()` (= "1.0.0") so the host's
-// applicability filter excludes it for graphs that opt into dynamic-shape
+// applicability filter excludes it for graphs that opt into override-shape
 // overrides while still using it for non-override graphs. Doubles as the
 // binary-compat regression: a plugin predating override-execute must
 // continue to serve non-override graphs unchanged.
@@ -35,7 +35,7 @@ public:
 
     /// Reports the baseline plugin SDK version ("1.0.0") — below
     /// `K_OVERRIDE_EXECUTE_MIN_API_VERSION`, so this plugin is filtered OUT
-    /// for any graph whose `is_dynamic_shape_enabled` attribute is true.
+    /// for any graph whose `is_override_shape_enabled` attribute is true.
     const char* getPluginApiVersion() const override
     {
         return apiVersionWithoutTweak();

@@ -6,14 +6,16 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <hipdnn_flatbuffers_sdk/data_objects/engine_details_generated.h>
@@ -66,6 +68,19 @@ inline constexpr std::size_t K_MAX_TEST_OVERRIDES = 8;
 /// tensor rank cap.
 inline constexpr std::size_t K_MAX_TEST_OVERRIDE_RANK = 8;
 
+using TestPluginSerializedContextPayload = std::array<uint8_t, 1>;
+
+struct TestPluginFreeDeleter
+{
+    void operator()(const void* ptr) const
+    {
+        std::free(const_cast<void*>(ptr));
+    }
+};
+
+using TestPluginMallocBuffer = std::unique_ptr<void, TestPluginFreeDeleter>;
+using TestPluginConstMallocBuffer = std::unique_ptr<const void, TestPluginFreeDeleter>;
+
 /**
  * @brief Per-thread record of the most recent execute call observed by a
  *        fake test plugin (RFC 0008 design point D5).
@@ -74,8 +89,8 @@ inline constexpr std::size_t K_MAX_TEST_OVERRIDE_RANK = 8;
  * via `DEFINE_TEST_PLUGIN_LAST_CALL_STORAGE(<suffix>)`); tests inspect it
  * through the suffixed `getLastCallRecord_<suffix>()` /
  * `resetLastCallRecord_<suffix>()` C entry points (resolved via
- * `lookupLastCallRecordAccessor` / `lookupLastCallRecordResetter` since
- * the symbols live inside dlopen'd `.so` files). The record captures the
+ * `lookupLastCallRecordAccessorIfLoaded` / `lookupLastCallRecordResetterIfLoaded`
+ * since the symbols live inside dlopen'd `.so` files). The record captures the
  * override selectors by *value* so tests can assert that the host
  * faithfully forwarded the variant-pack contents and so that any
  * plugin-side use of the captured pointers after host buffers go out of
@@ -142,8 +157,7 @@ static_assert(std::is_trivially_destructible_v<TestPluginLastCallRecord>,
 // the suffixed accessor matching the plugin under test. The symbols are
 // defined inside each plugin's `.so` (not linked into the test binary), so
 // callers must resolve them via `dlsym` against the plugin's own dlopen
-// handle — see `lookupLastCallRecordAccessor` / `lookupLastCallRecordResetter`
-// below.
+// handle — see the no-load lookup helpers below.
 // NOLINTBEGIN(readability-identifier-naming) - C symbol convention requires
 // the underscore-suffixed form so dlsym() lookups match the per-plugin
 // suffix passed to DEFINE_TEST_PLUGIN_LAST_CALL_STORAGE.
@@ -163,11 +177,8 @@ extern "C" void resetLastCallRecord_SecondOverride();
 /// The host engine framework loads plugin `.so` files with
 /// `RTLD_NOW | RTLD_LOCAL` (see `backend/src/PlatformUtils.linux.cpp`), so
 /// the symbols are NOT visible via `dlsym(RTLD_DEFAULT, ...)`. To reach
-/// them tests must `dlopen` the plugin path themselves — this just bumps
-/// the existing handle's refcount when the host has already loaded the
-/// library — and pass the resulting handle to `dlsym`. The handle is
-/// intentionally leaked: it stays valid for the lifetime of the test
-/// process, mirroring `TestPluginKnobRecorder`'s pattern.
+/// them tests ask the dynamic loader for an already-loaded handle and pass
+/// that handle to `dlsym`. The IfLoaded helpers never load a plugin.
 using TestPluginGetLastCallRecordFn = const TestPluginLastCallRecord* (*)();
 using TestPluginResetLastCallRecordFn = void (*)();
 
@@ -215,53 +226,117 @@ inline std::filesystem::path resolvePluginPathRelativeToBackend(const std::strin
     return std::filesystem::weakly_canonical(backendDir / requestedPath);
 }
 
-/// Returns (and caches) the handle for the plugin .so at `pluginPath`.
-/// Returns `nullptr` if dlopen fails (e.g., the plugin was never loaded
-/// and the path is invalid in the current test layout). Relative paths
-/// are rebased against the backend module's directory (matching the
-/// host's plugin loader) so the dlopen succeeds regardless of the test
-/// process's current working directory — which under ctest typically
-/// differs from the directory containing `test_plugins/`.
-inline void* openPluginForSymbolLookup(const std::string& pluginPath)
+inline void* openPluginIfLoaded(const std::string& pluginPath)
 {
-    static thread_local std::unordered_map<std::string, void*> s_handles;
-    auto iter = s_handles.find(pluginPath);
-    if(iter != s_handles.end())
-    {
-        return iter->second;
-    }
     const auto resolvedPath = resolvePluginPathRelativeToBackend(pluginPath);
-    void* handle = dlopen(resolvedPath.string().c_str(), RTLD_NOW | RTLD_LOCAL);
-    s_handles.emplace(pluginPath, handle);
-    return handle;
+    return dlopen(resolvedPath.string().c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
 }
 
 } // namespace test_plugin_internal
 
-inline TestPluginGetLastCallRecordFn lookupLastCallRecordAccessor(const std::string& pluginPath,
-                                                                  const std::string& suffix)
+class ScopedTestPluginLibrary
 {
-    void* handle = test_plugin_internal::openPluginForSymbolLookup(pluginPath);
-    if(handle == nullptr)
+public:
+    explicit ScopedTestPluginLibrary(std::string pluginPath)
+        : _pluginPath(std::move(pluginPath))
     {
-        return nullptr;
+        const auto resolvedPath
+            = test_plugin_internal::resolvePluginPathRelativeToBackend(_pluginPath);
+        _handle = dlopen(resolvedPath.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+        if(_handle == nullptr)
+        {
+            const char* error = dlerror();
+            throw std::runtime_error("Failed to dlopen test plugin '" + resolvedPath.string()
+                                     + "': " + (error != nullptr ? error : "unknown error"));
+        }
     }
+
+    ~ScopedTestPluginLibrary()
+    {
+        close();
+    }
+
+    ScopedTestPluginLibrary(const ScopedTestPluginLibrary&) = delete;
+    ScopedTestPluginLibrary& operator=(const ScopedTestPluginLibrary&) = delete;
+
+    ScopedTestPluginLibrary(ScopedTestPluginLibrary&& other) noexcept
+        : _pluginPath(std::move(other._pluginPath))
+        , _handle(std::exchange(other._handle, nullptr))
+    {
+    }
+
+    ScopedTestPluginLibrary& operator=(ScopedTestPluginLibrary&& other) noexcept
+    {
+        if(this != &other)
+        {
+            close();
+            _pluginPath = std::move(other._pluginPath);
+            _handle = std::exchange(other._handle, nullptr);
+        }
+        return *this;
+    }
+
+    template <typename Fn>
+    Fn lookup(const std::string& symbolName) const
+    {
+        if(_handle == nullptr)
+        {
+            return nullptr;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        return reinterpret_cast<Fn>(dlsym(_handle, symbolName.c_str()));
+    }
+
+    const std::string& pluginPath() const
+    {
+        return _pluginPath;
+    }
+
+private:
+    void close()
+    {
+        if(_handle != nullptr)
+        {
+            dlclose(_handle);
+            _handle = nullptr;
+        }
+    }
+
+    std::string _pluginPath;
+    void* _handle = nullptr;
+};
+
+inline TestPluginGetLastCallRecordFn
+    lookupLastCallRecordAccessor(const ScopedTestPluginLibrary& pluginLibrary,
+                                 const std::string& suffix)
+{
     const std::string symbolName = "getLastCallRecord_" + suffix;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    return reinterpret_cast<TestPluginGetLastCallRecordFn>(dlsym(handle, symbolName.c_str()));
+    return pluginLibrary.lookup<TestPluginGetLastCallRecordFn>(symbolName);
 }
 
-inline TestPluginResetLastCallRecordFn lookupLastCallRecordResetter(const std::string& pluginPath,
-                                                                    const std::string& suffix)
+inline TestPluginResetLastCallRecordFn
+    lookupLastCallRecordResetter(const ScopedTestPluginLibrary& pluginLibrary,
+                                 const std::string& suffix)
 {
-    void* handle = test_plugin_internal::openPluginForSymbolLookup(pluginPath);
-    if(handle == nullptr)
-    {
-        return nullptr;
-    }
     const std::string symbolName = "resetLastCallRecord_" + suffix;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    return reinterpret_cast<TestPluginResetLastCallRecordFn>(dlsym(handle, symbolName.c_str()));
+    return pluginLibrary.lookup<TestPluginResetLastCallRecordFn>(symbolName);
+}
+
+inline void resetLastCallRecord(const ScopedTestPluginLibrary& pluginLibrary,
+                                const std::string& suffix)
+{
+    auto* fn = lookupLastCallRecordResetter(pluginLibrary, suffix);
+    if(fn != nullptr)
+    {
+        fn();
+    }
+}
+
+inline const TestPluginLastCallRecord*
+    getLastCallRecord(const ScopedTestPluginLibrary& pluginLibrary, const std::string& suffix)
+{
+    auto* fn = lookupLastCallRecordAccessor(pluginLibrary, suffix);
+    return (fn != nullptr) ? fn() : nullptr;
 }
 
 /// Convenience: call `resetLastCallRecord_<suffix>()` if the symbol is
@@ -269,11 +344,20 @@ inline TestPluginResetLastCallRecordFn lookupLastCallRecordResetter(const std::s
 /// TLS state across all fake plugins regardless of which subset is loaded.
 inline void resetLastCallRecordIfLoaded(const std::string& pluginPath, const std::string& suffix)
 {
-    auto* fn = lookupLastCallRecordResetter(pluginPath, suffix);
+    void* handle = test_plugin_internal::openPluginIfLoaded(pluginPath);
+    if(handle == nullptr)
+    {
+        return;
+    }
+
+    const std::string symbolName = "resetLastCallRecord_" + suffix;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    auto* fn = reinterpret_cast<TestPluginResetLastCallRecordFn>(dlsym(handle, symbolName.c_str()));
     if(fn != nullptr)
     {
         fn();
     }
+    dlclose(handle);
 }
 
 /// Convenience: call `getLastCallRecord_<suffix>()` if the symbol is
@@ -282,8 +366,18 @@ inline void resetLastCallRecordIfLoaded(const std::string& pluginPath, const std
 inline const TestPluginLastCallRecord* getLastCallRecordIfLoaded(const std::string& pluginPath,
                                                                  const std::string& suffix)
 {
-    auto* fn = lookupLastCallRecordAccessor(pluginPath, suffix);
-    return (fn != nullptr) ? fn() : nullptr;
+    void* handle = test_plugin_internal::openPluginIfLoaded(pluginPath);
+    if(handle == nullptr)
+    {
+        return nullptr;
+    }
+
+    const std::string symbolName = "getLastCallRecord_" + suffix;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    auto* fn = reinterpret_cast<TestPluginGetLastCallRecordFn>(dlsym(handle, symbolName.c_str()));
+    const TestPluginLastCallRecord* record = (fn != nullptr) ? fn() : nullptr;
+    dlclose(handle);
+    return record;
 }
 
 // Base class for test plugins
@@ -513,7 +607,8 @@ public:
         return hipdnn_plugin_sdk::tryCatch([&, apiName = __func__]() {
             hipdnn_plugin_sdk::throwIfNull(handle);
 
-            *handle = new HipdnnEnginePluginHandle();
+            auto pluginHandle = std::make_unique<HipdnnEnginePluginHandle>();
+            *handle = pluginHandle.release();
 
             LOG_API_SUCCESS(apiName, "createdHandle=" << static_cast<void*>(*handle));
         });
@@ -526,8 +621,7 @@ public:
         return hipdnn_plugin_sdk::tryCatch([&, apiName = __func__]() {
             hipdnn_plugin_sdk::throwIfNull(handle);
 
-            delete handle;
-            handle = nullptr;
+            const std::unique_ptr<HipdnnEnginePluginHandle> pluginHandle(handle);
 
             LOG_API_SUCCESS(apiName, "destroyed");
         });
@@ -608,10 +702,11 @@ public:
             builder.Finish(newEngineDetails);
             auto serializedDetails = builder.Release();
 
-            auto* tempBuffer = new uint8_t[serializedDetails.size()];
-            std::memcpy(tempBuffer, serializedDetails.data(), serializedDetails.size());
+            TestPluginMallocBuffer tempBuffer(std::malloc(serializedDetails.size()));
+            hipdnn_plugin_sdk::throwIfNull(tempBuffer.get());
+            std::memcpy(tempBuffer.get(), serializedDetails.data(), serializedDetails.size());
 
-            engineDetails->ptr = tempBuffer;
+            engineDetails->ptr = tempBuffer.release();
             engineDetails->size = serializedDetails.size();
 
             LOG_API_SUCCESS(apiName, "engineDetails->ptr=" << engineDetails->ptr);
@@ -637,7 +732,9 @@ public:
 
             hipdnn_plugin_sdk::throwIfNull(engineDetails->ptr);
 
-            delete[] static_cast<const uint8_t*>(engineDetails->ptr);
+            const TestPluginConstMallocBuffer engineDetailsBytes(engineDetails->ptr);
+            engineDetails->ptr = nullptr;
+            engineDetails->size = 0;
 
             LOG_API_SUCCESS(apiName, "engineDetails->ptr=" << engineDetails->ptr);
         });
@@ -732,7 +829,8 @@ public:
             const hipdnn_flatbuffers_sdk::flatbuffer_utilities::EngineConfigWrapper
                 engineConfigWrapper(engineConfig->ptr, engineConfig->size);
 
-            *executionContext = new HipdnnEnginePluginExecutionContext();
+            auto context = std::make_unique<HipdnnEnginePluginExecutionContext>();
+            *executionContext = context.release();
 
             LOG_API_SUCCESS(apiName,
                             "createdExecutionContext=" << static_cast<void*>(*executionContext));
@@ -757,9 +855,115 @@ public:
                                                                "No execution context to destroy");
             }
 
-            delete executionContext;
+            const std::unique_ptr<HipdnnEnginePluginExecutionContext> context(executionContext);
 
             LOG_API_SUCCESS(apiName, "destroyed executionContext");
+        });
+    }
+
+    static hipdnnPluginStatus_t
+        enginePluginSerializeExecutionContext(hipdnnEnginePluginHandle_t handle,
+                                              hipdnnEnginePluginExecutionContext_t executionContext,
+                                              hipdnnPluginConstData_t* serializedContext)
+    {
+        LOG_API_ENTRY("handle=" << static_cast<void*>(handle)
+                                << ", executionContext=" << static_cast<void*>(executionContext)
+                                << ", serializedContext=" << static_cast<void*>(serializedContext));
+
+        return hipdnn_plugin_sdk::tryCatch([&, apiName = __func__]() {
+            hipdnn_plugin_sdk::throwIfNull(handle);
+            hipdnn_plugin_sdk::throwIfNull(executionContext);
+            hipdnn_plugin_sdk::throwIfNull(serializedContext);
+            hipdnn_plugin_sdk::throwIfNull(getInstance());
+
+            if(!getInstance()->supportsEngineOperations())
+            {
+                throw hipdnn_plugin_sdk::HipdnnPluginException(
+                    HIPDNN_PLUGIN_STATUS_INTERNAL_ERROR,
+                    "No execution context available to serialize");
+            }
+
+            auto payload = std::make_unique<TestPluginSerializedContextPayload>();
+            (*payload)[0] = 0x42;
+
+            LOG_API_SUCCESS(apiName, "serialized context");
+
+            serializedContext->ptr = payload.release();
+            serializedContext->size = sizeof(TestPluginSerializedContextPayload);
+        });
+    }
+
+    static hipdnnPluginStatus_t
+        enginePluginDestroySerializedExecutionContext(hipdnnEnginePluginHandle_t handle,
+                                                      hipdnnPluginConstData_t* serializedContext)
+    {
+        LOG_API_ENTRY("handle=" << static_cast<void*>(handle)
+                                << ", serializedContext=" << static_cast<void*>(serializedContext));
+
+        return hipdnn_plugin_sdk::tryCatch([&, apiName = __func__]() {
+            hipdnn_plugin_sdk::throwIfNull(handle);
+            hipdnn_plugin_sdk::throwIfNull(serializedContext);
+            hipdnn_plugin_sdk::throwIfNull(serializedContext->ptr);
+            hipdnn_plugin_sdk::throwIfNull(getInstance());
+
+            if(!getInstance()->supportsEngineOperations())
+            {
+                throw hipdnn_plugin_sdk::HipdnnPluginException(
+                    HIPDNN_PLUGIN_STATUS_INTERNAL_ERROR,
+                    "No serialized execution context to destroy");
+            }
+
+            const std::unique_ptr<const TestPluginSerializedContextPayload> payload(
+                static_cast<const TestPluginSerializedContextPayload*>(serializedContext->ptr));
+            serializedContext->ptr = nullptr;
+            serializedContext->size = 0;
+
+            LOG_API_SUCCESS(apiName, "destroyed serialized context");
+        });
+    }
+
+    static hipdnnPluginStatus_t enginePluginCreateExecutionContextFromSerialized(
+        hipdnnEnginePluginHandle_t handle,
+        const hipdnnPluginConstData_t* engineConfig,
+        const hipdnnPluginConstData_t* serializedContext,
+        hipdnnEnginePluginExecutionContext_t* executionContext)
+    {
+        LOG_API_ENTRY("handle=" << static_cast<void*>(handle) << ", engineConfig="
+                                << static_cast<const void*>(engineConfig) << ", serializedContext="
+                                << static_cast<const void*>(serializedContext)
+                                << ", executionContext=" << static_cast<void*>(executionContext));
+
+        return hipdnn_plugin_sdk::tryCatch([&, apiName = __func__]() {
+            hipdnn_plugin_sdk::throwIfNull(handle);
+            hipdnn_plugin_sdk::throwIfNull(engineConfig);
+            hipdnn_plugin_sdk::throwIfNull(serializedContext);
+            hipdnn_plugin_sdk::throwIfNull(serializedContext->ptr);
+            hipdnn_plugin_sdk::throwIfNull(executionContext);
+            hipdnn_plugin_sdk::throwIfNull(getInstance());
+
+            if(!getInstance()->supportsEngineOperations())
+            {
+                throw hipdnn_plugin_sdk::HipdnnPluginException(
+                    HIPDNN_PLUGIN_STATUS_INTERNAL_ERROR,
+                    "No engines available - cannot create execution context from serialized data");
+            }
+
+            const auto* payload
+                = static_cast<const TestPluginSerializedContextPayload*>(serializedContext->ptr);
+            if(serializedContext->size != sizeof(TestPluginSerializedContextPayload)
+               || (*payload)[0] != 0x42)
+            {
+                throw hipdnn_plugin_sdk::HipdnnPluginException(
+                    HIPDNN_PLUGIN_STATUS_INTERNAL_ERROR,
+                    "Serialized execution context payload is malformed");
+            }
+
+            auto context = std::make_unique<HipdnnEnginePluginExecutionContext>();
+
+            LOG_API_SUCCESS(apiName,
+                            "createdExecutionContext=" << static_cast<void*>(context.get()));
+
+            *executionContext = context.release();
         });
     }
 
@@ -981,6 +1185,32 @@ private:
         return TestPluginBase::enginePluginDestroyExecutionContext(handle, executionContext);     \
     }                                                                                             \
                                                                                                   \
+    hipdnnPluginStatus_t hipdnnEnginePluginSerializeExecutionContext(                             \
+        hipdnnEnginePluginHandle_t handle,                                                        \
+        hipdnnEnginePluginExecutionContext_t executionContext,                                    \
+        hipdnnPluginConstData_t* serializedContext)                                               \
+    {                                                                                             \
+        return TestPluginBase::enginePluginSerializeExecutionContext(                             \
+            handle, executionContext, serializedContext);                                         \
+    }                                                                                             \
+                                                                                                  \
+    hipdnnPluginStatus_t hipdnnEnginePluginDestroySerializedExecutionContext(                     \
+        hipdnnEnginePluginHandle_t handle, hipdnnPluginConstData_t* serializedContext)            \
+    {                                                                                             \
+        return TestPluginBase::enginePluginDestroySerializedExecutionContext(handle,              \
+                                                                             serializedContext);  \
+    }                                                                                             \
+                                                                                                  \
+    hipdnnPluginStatus_t hipdnnEnginePluginCreateExecutionContextFromSerialized(                  \
+        hipdnnEnginePluginHandle_t handle,                                                        \
+        const hipdnnPluginConstData_t* engineConfig,                                              \
+        const hipdnnPluginConstData_t* serializedContext,                                         \
+        hipdnnEnginePluginExecutionContext_t* executionContext)                                   \
+    {                                                                                             \
+        return TestPluginBase::enginePluginCreateExecutionContextFromSerialized(                  \
+            handle, engineConfig, serializedContext, executionContext);                           \
+    }                                                                                             \
+                                                                                                  \
     hipdnnPluginStatus_t                                                                          \
         hipdnnEnginePluginExecuteOpGraph(hipdnnEnginePluginHandle_t handle,                       \
                                          hipdnnEnginePluginExecutionContext_t executionContext,   \
@@ -996,9 +1226,8 @@ private:
 /**
  * Companion to `REGISTER_TEST_PLUGIN_API()`: emits ONLY the optional
  * `hipdnnEnginePluginExecuteOpGraphWithOverrides` symbol (RFC 0008 §4.5).
- * Plugins that should appear to opt out (Test #3 / #20: TestVersionLiarPlugin
- * and TestOverrideOmittingPlugin) simply do not invoke this macro, so the
- * symbol is absent from the resulting `.so` and the host's `tryAssignSymbol`
+ * Plugins that should appear to opt out simply do not invoke this macro, so
+ * the symbol is absent from the resulting `.so` and the host's `tryAssignSymbol`
  * resolution leaves `_funcExecuteOpGraphWithOverrides` null.
  */
 #define REGISTER_TEST_PLUGIN_OVERRIDE_API()                                               \

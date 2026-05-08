@@ -56,7 +56,7 @@ std::unique_ptr<hipdnn_flatbuffers_sdk::data_objects::GraphT>
     graph->preferred_engine_id = _preferredEngineId;
     // Schema field is `bool = false`; FlatBuffers omits wire bytes when the
     // value equals the default, so legacy readers continue to see "false".
-    graph->is_dynamic_shape_enabled = _isDynamicShapeEnabled;
+    graph->is_override_shape_enabled = _isOverrideShapeEnabled;
     graph->name = _name;
 
     std::unordered_map<int64_t, std::shared_ptr<TensorDescriptor>> seenTensors;
@@ -135,16 +135,16 @@ void GraphDescriptor::setPreferredEngineId(hipdnnBackendAttributeType_t attribut
     _preferredEngineId = flatbufferOptional;
 }
 
-void GraphDescriptor::setIsDynamicShapeEnabled(hipdnnBackendAttributeType_t attributeType,
-                                               int64_t elementCount,
-                                               const void* arrayOfElements)
+void GraphDescriptor::setIsOverrideShapeEnabled(hipdnnBackendAttributeType_t attributeType,
+                                                int64_t elementCount,
+                                                const void* arrayOfElements)
 {
-    setScalar(_isDynamicShapeEnabled,
+    setScalar(_isOverrideShapeEnabled,
               HIPDNN_TYPE_BOOLEAN,
               attributeType,
               elementCount,
               arrayOfElements,
-              "GraphDescriptor::setIsDynamicShapeEnabled");
+              "GraphDescriptor::setIsOverrideShapeEnabled");
 }
 
 void GraphDescriptor::setHandle(hipdnnBackendAttributeType_t attributeType,
@@ -210,8 +210,8 @@ void GraphDescriptor::getAttribute(hipdnnBackendAttributeName_t attributeName,
     case HIPDNN_ATTR_OPERATIONGRAPH_PREFERRED_ENGINE_ID_EXT:
         getPreferredEngineId(attributeType, requestedElementCount, elementCount, arrayOfElements);
         break;
-    case HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED:
-        getIsDynamicShapeEnabled(
+    case HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED:
+        getIsOverrideShapeEnabled(
             attributeType, requestedElementCount, elementCount, arrayOfElements);
         break;
     case HIPDNN_ATTR_OPERATIONGRAPH_NAME_EXT:
@@ -275,12 +275,12 @@ void GraphDescriptor::getPreferredEngineId(hipdnnBackendAttributeType_t attribut
                                          "GraphDescriptor::getAttribute()");
 }
 
-void GraphDescriptor::getIsDynamicShapeEnabled(hipdnnBackendAttributeType_t attributeType,
-                                               int64_t requestedElementCount,
-                                               int64_t* elementCount,
-                                               void* arrayOfElements) const
+void GraphDescriptor::getIsOverrideShapeEnabled(hipdnnBackendAttributeType_t attributeType,
+                                                int64_t requestedElementCount,
+                                                int64_t* elementCount,
+                                                void* arrayOfElements) const
 {
-    getScalar(_isDynamicShapeEnabled,
+    getScalar(_isOverrideShapeEnabled,
               HIPDNN_TYPE_BOOLEAN,
               attributeType,
               requestedElementCount,
@@ -359,8 +359,8 @@ void GraphDescriptor::setAttribute(hipdnnBackendAttributeName_t attributeName,
     case HIPDNN_ATTR_OPERATIONGRAPH_PREFERRED_ENGINE_ID_EXT:
         setPreferredEngineId(attributeType, elementCount, arrayOfElements);
         break;
-    case HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED:
-        setIsDynamicShapeEnabled(attributeType, elementCount, arrayOfElements);
+    case HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED:
+        setIsOverrideShapeEnabled(attributeType, elementCount, arrayOfElements);
         break;
     case HIPDNN_ATTR_OPERATIONGRAPH_NAME_EXT:
         setString(
@@ -403,7 +403,7 @@ void GraphDescriptor::deserializeGraph(const uint8_t* serializedGraph, size_t gr
     _preferredEngineId = graph->preferred_engine_id;
     // Schema field is `bool = false`. Legacy graphs that predate the field
     // deserialize to false via the FlatBuffers default; explicit `true` survives.
-    _isDynamicShapeEnabled = graph->is_dynamic_shape_enabled;
+    _isOverrideShapeEnabled = graph->is_override_shape_enabled;
     _name = graph->name;
 
     // Populate _operations from the deserialized graph nodes

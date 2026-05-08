@@ -151,7 +151,7 @@ namespace hipdnn_frontend::graph
  */
 struct OverrideEntry
 {
-    /// Per-axis override dims for the tensor identified by the map key.
+    /// Per-axis override shape values for the tensor identified by the map key.
     std::vector<int64_t> shape;
     /// Per-axis override strides for the tensor identified by the map key.
     std::vector<int64_t> stride;
@@ -195,14 +195,12 @@ private:
 
     std::optional<int64_t> _preferredEngineId;
 
-    /// Dynamic-shape opt-in (RFC 0008). The optional distinguishes
-    /// "user explicitly set a value" (round-trips through serialize) from
-    /// "user never touched it" (omitted from the serialized form). The backend
-    /// default is `false` for legacy graphs deserialized without the field.
+    /// Override-shape opt-in (RFC 0008). When unset, lowering skips writing
+    /// the backend attribute and the backend/serialized default is false.
     /// The PUBLIC setter/getter is `#ifdef HIPDNN_ENABLE_SDPA`-gated; the member
     /// itself is unconditionally compiled so internal pack/unpack/lowering paths
     /// can thread the flag through whether or not SDPA is enabled at build time.
-    std::optional<bool> _isDynamicShapeEnabled;
+    std::optional<bool> _isOverrideShapeEnabled;
 
     static std::optional<int64_t> getDefaultEngineId()
     {
@@ -279,6 +277,48 @@ private:
     {
         _graphDesc.reset();
         _graphDescFinalized = false;
+    }
+
+    static Error
+        populateBaseVariantPackDescriptor(detail::ScopedHipdnnBackendDescriptor& variantPackDesc,
+                                          std::unordered_map<int64_t, void*>& variantPack,
+                                          void* workspace)
+    {
+        std::vector<int64_t> variantPackKeys;
+        std::vector<void*> variantPackValues;
+        variantPackKeys.reserve(variantPack.size());
+        variantPackValues.reserve(variantPack.size());
+        for(const auto& [key, value] : variantPack)
+        {
+            variantPackKeys.push_back(key);
+            variantPackValues.push_back(value);
+        }
+
+        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
+                                             variantPackDesc.get(),
+                                             HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+                                             HIPDNN_TYPE_VOID_PTR,
+                                             static_cast<int64_t>(variantPackValues.size()),
+                                             static_cast<const void*>(variantPackValues.data())),
+                                         "failed to set the variant pack data pointers.");
+
+        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
+                                             variantPackDesc.get(),
+                                             HIPDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
+                                             HIPDNN_TYPE_INT64,
+                                             static_cast<int64_t>(variantPackKeys.size()),
+                                             variantPackKeys.data()),
+                                         "failed to set the variant pack unique ids.");
+
+        HIPDNN_RETURN_ON_BACKEND_FAILURE(
+            detail::hipdnnBackend()->backendSetAttribute(variantPackDesc.get(),
+                                                         HIPDNN_ATTR_VARIANT_PACK_WORKSPACE,
+                                                         HIPDNN_TYPE_VOID_PTR,
+                                                         1,
+                                                         static_cast<const void*>(&workspace)),
+            "failed to set the variant pack workspace.");
+
+        return {};
     }
 
     /// Finalize an existing unfinalized descriptor by adding a handle and finalizing
@@ -412,7 +452,7 @@ private:
                 toHipdnnDataType(graph_attributes.get_intermediate_data_type()),
                 toHipdnnDataType(graph_attributes.get_io_data_type()),
                 _preferredEngineId,
-                _isDynamicShapeEnabled,
+                _isOverrideShapeEnabled,
                 graph_attributes.get_name(),
                 desc));
             setGraphDesc(std::move(desc), true);
@@ -425,7 +465,7 @@ private:
                 toHipdnnDataType(graph_attributes.get_intermediate_data_type()),
                 toHipdnnDataType(graph_attributes.get_io_data_type()),
                 _preferredEngineId,
-                _isDynamicShapeEnabled,
+                _isOverrideShapeEnabled,
                 graph_attributes.get_name(),
                 desc));
             setGraphDesc(std::move(desc), false);
@@ -955,15 +995,15 @@ protected:
         std::vector<std::shared_ptr<graph::INode>> tempNodes;
         graph::GraphAttributes tempAttrs;
         std::optional<int64_t> tempEngineId;
-        std::optional<bool> tempDynamicShapeEnabled;
+        std::optional<bool> tempOverrideShapeEnabled;
 
         HIPDNN_CHECK_ERROR(detail::unpackGraphDescriptor(
-            graphDesc, tempNodes, tempAttrs, tempEngineId, tempDynamicShapeEnabled));
+            graphDesc, tempNodes, tempAttrs, tempEngineId, tempOverrideShapeEnabled));
 
         _sub_nodes = std::move(tempNodes);
         graph_attributes = std::move(tempAttrs);
         _preferredEngineId = tempEngineId;
-        _isDynamicShapeEnabled = tempDynamicShapeEnabled;
+        _isOverrideShapeEnabled = tempOverrideShapeEnabled;
 
         // The frontend state has been fully replaced from the backend descriptor.
         // Any cached backend descriptors are stale and must be cleared. The caller
@@ -1327,10 +1367,10 @@ public:
         std::vector<std::shared_ptr<graph::INode>> tempNodes;
         graph::GraphAttributes tempAttrs;
         std::optional<int64_t> tempEngineId;
-        std::optional<bool> tempDynamicShapeEnabled;
+        std::optional<bool> tempOverrideShapeEnabled;
 
         auto [graphDesc, err] = detail::deserializeAndUnpackGraph(
-            handle, data, tempNodes, tempAttrs, tempEngineId, tempDynamicShapeEnabled);
+            handle, data, tempNodes, tempAttrs, tempEngineId, tempOverrideShapeEnabled);
         if(err.is_bad())
         {
             return err;
@@ -1339,7 +1379,7 @@ public:
         _sub_nodes = std::move(tempNodes);
         graph_attributes = std::move(tempAttrs);
         _preferredEngineId = tempEngineId;
-        _isDynamicShapeEnabled = tempDynamicShapeEnabled;
+        _isOverrideShapeEnabled = tempOverrideShapeEnabled;
         setGraphDesc(std::move(graphDesc), handle != nullptr);
         _engineConfigDesc.reset();
         _executionPlanDesc.reset();
@@ -1405,8 +1445,12 @@ public:
 
     /** @brief Deserialize a compiled backend execution plan for execution.
      *
-     * This restores only the compiled plan. It does not restore the frontend
-     * operation graph structure; execute using UID-based variant packs.
+     * This restores enough backend state to execute the compiled plan, but it
+     * does not restore frontend graph details such as tensor attributes,
+     * declared shapes, or declared strides. UID-based override execution is
+     * allowed on this lightweight plan-only object; graph-aware override
+     * validation is skipped, so callers must supply overrides that are
+     * consistent with the deserialized plan.
      */
     // NOLINTNEXTLINE(readability-identifier-naming)
     Error deserialize_compiled_plan(hipdnnHandle_t handle, const std::vector<uint8_t>& data)
@@ -1421,11 +1465,20 @@ public:
         _engineConfigDesc.reset();
         resetGraphDesc();
         _sub_nodes.clear();
+        _isOverrideShapeEnabled.reset();
 
         return {};
     }
 
-    /** @brief Deserialize a compiled backend execution plan for execution. */
+    /** @brief Deserialize a compiled backend execution plan for execution.
+     *
+     * This restores enough backend state to execute the compiled plan, but it
+     * does not restore frontend graph details such as tensor attributes,
+     * declared shapes, or declared strides. UID-based override execution is
+     * allowed on this lightweight plan-only object; graph-aware override
+     * validation is skipped, so callers must supply overrides that are
+     * consistent with the deserialized plan.
+     */
     // NOLINTNEXTLINE(readability-identifier-naming)
     Error from_compiled_plan_binary(hipdnnHandle_t handle, const std::vector<uint8_t>& data)
     {
@@ -1556,10 +1609,10 @@ public:
         std::vector<std::shared_ptr<graph::INode>> tempNodes;
         graph::GraphAttributes tempAttrs;
         std::optional<int64_t> tempEngineId;
-        std::optional<bool> tempDynamicShapeEnabled;
+        std::optional<bool> tempOverrideShapeEnabled;
 
         auto [graphDesc, err] = detail::deserializeAndUnpackJsonGraph(
-            handle, jsonData, tempNodes, tempAttrs, tempEngineId, tempDynamicShapeEnabled);
+            handle, jsonData, tempNodes, tempAttrs, tempEngineId, tempOverrideShapeEnabled);
         if(err.is_bad())
         {
             return err;
@@ -1568,7 +1621,7 @@ public:
         _sub_nodes = std::move(tempNodes);
         graph_attributes = std::move(tempAttrs);
         _preferredEngineId = tempEngineId;
-        _isDynamicShapeEnabled = tempDynamicShapeEnabled;
+        _isOverrideShapeEnabled = tempOverrideShapeEnabled;
         setGraphDesc(std::move(graphDesc), handle != nullptr);
         _engineConfigDesc.reset();
         _executionPlanDesc.reset();
@@ -1829,40 +1882,8 @@ public:
             return {ErrorCode::HIPDNN_BACKEND_ERROR, "Failed to create variant pack descriptor."};
         }
 
-        //split variant_pack into vector of keys and vector of values
-        std::vector<int64_t> variantPackKeys;
-        std::vector<void*> variantPackValues;
-        variantPackKeys.reserve(variantPack.size());
-        variantPackValues.reserve(variantPack.size());
-        for(const auto& [key, value] : variantPack)
-        {
-            variantPackKeys.push_back(key);
-            variantPackValues.push_back(value);
-        }
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
-                                             variantPackDesc->get(),
-                                             HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
-                                             HIPDNN_TYPE_VOID_PTR,
-                                             static_cast<int64_t>(variantPackValues.size()),
-                                             static_cast<const void*>(variantPackValues.data())),
-                                         "failed to set the variant pack data pointers.");
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
-                                             variantPackDesc->get(),
-                                             HIPDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
-                                             HIPDNN_TYPE_INT64,
-                                             static_cast<int64_t>(variantPackKeys.size()),
-                                             variantPackKeys.data()),
-                                         "failed to set the variant pack unique ids.");
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(
-            detail::hipdnnBackend()->backendSetAttribute(variantPackDesc->get(),
-                                                         HIPDNN_ATTR_VARIANT_PACK_WORKSPACE,
-                                                         HIPDNN_TYPE_VOID_PTR,
-                                                         1,
-                                                         static_cast<const void*>(&workspace)),
-            "failed to set the variant pack unique ids.");
+        HIPDNN_CHECK_ERROR(
+            populateBaseVariantPackDescriptor(*variantPackDesc, variantPack, workspace));
 
         HIPDNN_RETURN_ON_BACKEND_FAILURE(
             detail::hipdnnBackend()->backendFinalize(variantPackDesc->get()),
@@ -1891,15 +1912,15 @@ private:
      * Evaluation order (intentionally non-numeric): rules 1, 5, 2, 3, 6, 7, 4, 8.
      * Rationale: cheap structural checks first (1: array-length consistency,
      * 5: duplicate UIDs), then per-entry checks against declared tensors
-     * (2: unknown UID, 3: rank mismatch, 6: positive dims, 7: positive strides),
+     * (2: unknown UID, 3: rank mismatch, 6: positive shape values, 7: positive strides),
      * then the shape/stride consistency checks that depend on the declared
      * tensor metadata loaded for rules 2/3 (4: max-shape exceeded, 8:
      * stride-ordering preserved). Reading the rule-N tags inline therefore
      * does NOT match source order — this header documents the actual sequence.
      *
-     * Note: rule 4 ("max-shape exceeded") currently compares ALL declared
-     * dims (no wildcards yet); RFC 0008 §4.2.1 r4 carves wildcards (`-1`)
-     * out for a future revision. The "all-dims" phrasing is intentional —
+     * Note: rule 4 ("max-shape exceeded") currently compares all declared
+     * shape values (no wildcards yet); RFC 0008 §4.2.1 r4 carves wildcards (`-1`)
+     * out for a future revision. The "all shape values" phrasing is intentional:
      * when wildcards are introduced, the test suite for rule 4 will
      * exercise the new carve-out.
      */
@@ -1966,7 +1987,7 @@ private:
                             + std::to_string(stride.size()) + " (RFC 0008 §4.2.1 rule 3)."};
             }
 
-            // Rule 6: positive dim values. Compare ALL dims (no wildcards
+            // Rule 6: positive shape values. Compare ALL shape values (no wildcards
             // today; a future `-1` sentinel will require carve-out).
             for(size_t d = 0; d < shape.size(); ++d)
             {
@@ -1991,9 +2012,8 @@ private:
                 }
             }
 
-            // Rule 4: max-shape exceeded. ALL dims compared today. A future
-            // revision will carve out wildcards (`-1`); the "all dims"
-            // phrasing means a change to skip wildcards trips Test #17.
+            // Rule 4: max-shape exceeded. All declared shape values are
+            // compared today. A future revision will carve out wildcards (`-1`).
             for(size_t d = 0; d < shape.size(); ++d)
             {
                 if(shape[d] > declaredDims[d])
@@ -2006,17 +2026,12 @@ private:
                 }
             }
 
-            // Rule 8: stride-ordering preserved (D4 phrasing).
+            // Rule 8: stride-ordering preserved.
             // Element-strides imply an axis ordering by descending magnitude;
             // the override permutation must match the declared permutation.
-            // A previous size-equality guard silently no-op'd this rule when
-            // declared-strides and override-strides ranks differed; that
-            // guard has been removed so rank-mismatched declared strides are
-            // surfaced explicitly here. Rule 3 already enforces that override
-            // shape and override stride match the declared dim rank, so the
-            // only way the two stride vectors can differ in length is via a
-            // declared-stride / declared-dim rank mismatch on the tensor
-            // itself (a graph-construction issue worth diagnosing).
+            // Rule 3 already enforces that override shape and override stride
+            // match the declared dim rank, so a mismatch here identifies a
+            // declared-stride / declared-dim rank mismatch in the graph.
             if(!declaredStrides.empty())
             {
                 if(declaredStrides.size() != stride.size())
@@ -2045,7 +2060,7 @@ private:
                     return {ErrorCode::INVALID_VALUE,
                             "Override stride permutation for UID " + std::to_string(uid)
                                 + " does not match declared element-stride argsort "
-                                  "(RFC 0008 §4.2.1 rule 8 / D4 phrasing)."};
+                                  "(RFC 0008 §4.2.1 rule 8)."};
                 }
             }
         }
@@ -2058,16 +2073,20 @@ public:
      * @brief Execute the graph with execute-time per-tensor shape/stride
      *        overrides (RFC 0008, parallel-array form).
      *
-     * The graph must have opted in via `set_dynamic_shape_enabled(true)`
-     * before this overload is called. If not, the call returns
-     * `INVALID_VALUE` before any backend interaction (RFC 0008 §7.1).
+     * A graph with frontend tensor metadata must have opted in via
+     * `set_override_shape_enabled(true)` before this overload is called. If
+     * not, the call returns `INVALID_VALUE` before any backend interaction.
+     * A lightweight object restored from compiled-plan bytes has no frontend
+     * graph metadata; in that mode, override execution is allowed and only
+     * structural packability is validated before the backend call.
      *
      * The three parallel arrays are positionally indexed: for each `i`,
      * `overrideShapes[i]` and `overrideStrides[i]` describe the per-axis
-     * dims and element-strides for the tensor identified by
+     * shape values and element-strides for the tensor identified by
      * `overrideUids[i]`. Eight validation rules from RFC 0008 §4.2.1 are
-     * enforced before any backend call; on the first violation the
-     * function returns `INVALID_VALUE` with a rule-specific message.
+     * enforced before any backend call when frontend graph metadata is
+     * available; on the first violation the function returns
+     * `INVALID_VALUE` with a rule-specific message.
      *
      * **No-overrides short-circuit.** Calling this overload with empty
      * vectors is equivalent to a non-override execute call: the
@@ -2079,7 +2098,7 @@ public:
      * @param variantPack Map from tensor UID to device pointer (existing payload).
      * @param workspace Workspace pointer (may be nullptr if size is 0).
      * @param overrideUids Tensor UIDs whose shape/stride is being overridden.
-     * @param overrideShapes Per-tensor override dims (parallel to overrideUids).
+     * @param overrideShapes Per-tensor override shape values (parallel to overrideUids).
      * @param overrideStrides Per-tensor override element-strides (parallel to overrideUids).
      * @return ErrorCode::OK on success; ErrorCode::INVALID_VALUE on validation
      *         failure or "overrides without flag"; ErrorCode::HIPDNN_BACKEND_ERROR
@@ -2103,40 +2122,105 @@ public:
                     "from_compiled_plan_binary() first."};
         }
 
-        // C.6 — Reject "overrides without flag" before any backend interaction.
-        if(!_isDynamicShapeEnabled.value_or(false))
-        {
-            HIPDNN_FE_LOG_INFO("Override execute called on graph "
-                               << graph_attributes.get_name()
-                               << " without set_dynamic_shape_enabled(true); "
-                                  "rejecting per RFC 0008 §7.1.");
-            return {ErrorCode::INVALID_VALUE,
-                    "Graph::execute override overload called on a graph that did "
-                    "not call set_dynamic_shape_enabled(true). The override flag "
-                    "must be set at build time before per-execute overrides are "
-                    "supplied (RFC 0008 §7.1)."};
-        }
-
-        // C.5 — No-overrides short-circuit. Empty parallel arrays mean the
+        // No-overrides short-circuit. Empty parallel arrays mean the
         // caller wants the existing entry; skip writing the OVERRIDE_*
         // variant-pack attributes so host dispatch falls through to the
-        // non-override plugin entry.
+        // non-override plugin entry. This also supports compiled-plan-only
+        // objects whose frontend graph details were not restored.
         if(overrideUids.empty() && overrideShapes.empty() && overrideStrides.empty())
         {
             HIPDNN_FE_LOG_INFO("Override execute called on graph "
                                << graph_attributes.get_name()
                                << " with empty override vectors; falling through to "
-                                  "non-override entry (RFC 0008 §4.2 final paragraph).");
+                                  "non-override entry.");
             return execute(handle, variantPack, workspace);
         }
 
-        // C.4 — RFC 0008 §4.2.1 validation (8 rules) BEFORE any setAttribute call.
-        HIPDNN_CHECK_ERROR(
-            validateOverrideArguments(overrideUids, overrideShapes, overrideStrides));
+        const bool planOnly = _sub_nodes.empty();
+        if(planOnly)
+        {
+            if(overrideUids.size() != overrideShapes.size()
+               || overrideUids.size() != overrideStrides.size())
+            {
+                return {ErrorCode::INVALID_VALUE,
+                        "Override arrays have inconsistent sizes: "
+                        "override_uids.size()="
+                            + std::to_string(overrideUids.size()) + ", override_shapes.size()="
+                            + std::to_string(overrideShapes.size()) + ", override_strides.size()="
+                            + std::to_string(overrideStrides.size()) + "."};
+            }
+
+            for(size_t i = 0; i < overrideUids.size(); ++i)
+            {
+                if(overrideShapes[i].size() != overrideStrides[i].size())
+                {
+                    return {
+                        ErrorCode::INVALID_VALUE,
+                        "Override shape/stride rank mismatch at index " + std::to_string(i)
+                            + ": override shape rank=" + std::to_string(overrideShapes[i].size())
+                            + ", override stride rank=" + std::to_string(overrideStrides[i].size())
+                            + "."};
+                }
+                if(overrideShapes[i].empty())
+                {
+                    return {ErrorCode::INVALID_VALUE,
+                            "Override shape/stride rank at index " + std::to_string(i)
+                                + " must be non-zero for compiled-plan-only execution."};
+                }
+
+                for(size_t d = 0; d < overrideShapes[i].size(); ++d)
+                {
+                    if(overrideShapes[i][d] <= 0)
+                    {
+                        return {ErrorCode::INVALID_VALUE,
+                                "Override shape value at index " + std::to_string(i) + " axis "
+                                    + std::to_string(d)
+                                    + " must be positive for compiled-plan-only execution: "
+                                    + std::to_string(overrideShapes[i][d]) + "."};
+                    }
+                    if(overrideStrides[i][d] <= 0)
+                    {
+                        return {ErrorCode::INVALID_VALUE,
+                                "Override stride value at index " + std::to_string(i) + " axis "
+                                    + std::to_string(d)
+                                    + " must be positive for compiled-plan-only execution: "
+                                    + std::to_string(overrideStrides[i][d]) + "."};
+                    }
+                }
+            }
+
+            std::unordered_set<int64_t> seen;
+            seen.reserve(overrideUids.size());
+            for(const auto uid : overrideUids)
+            {
+                if(!seen.insert(uid).second)
+                {
+                    return {ErrorCode::INVALID_VALUE,
+                            "Duplicate UID " + std::to_string(uid)
+                                + " in override_uids for compiled-plan-only execution."};
+                }
+            }
+        }
+        else
+        {
+            if(!_isOverrideShapeEnabled.value_or(false))
+            {
+                HIPDNN_FE_LOG_INFO("Override execute called on graph "
+                                   << graph_attributes.get_name()
+                                   << " without set_override_shape_enabled(true).");
+                return {ErrorCode::INVALID_VALUE,
+                        "Graph::execute override overload called on a graph that did "
+                        "not call set_override_shape_enabled(true). The override flag "
+                        "must be set at build time before per-execute overrides are "
+                        "supplied."};
+            }
+
+            HIPDNN_CHECK_ERROR(
+                validateOverrideArguments(overrideUids, overrideShapes, overrideStrides));
+        }
 
         HIPDNN_FE_LOG_INFO("Executing graph " << graph_attributes.get_name() << " with "
-                                              << overrideUids.size()
-                                              << " override entries (RFC 0008).");
+                                              << overrideUids.size() << " override entries.");
 
         auto variantPackDesc = std::make_unique<detail::ScopedHipdnnBackendDescriptor>(
             HIPDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
@@ -2145,40 +2229,8 @@ public:
             return {ErrorCode::HIPDNN_BACKEND_ERROR, "Failed to create variant pack descriptor."};
         }
 
-        // Existing variant-pack payload (mirrors the non-override execute path).
-        std::vector<int64_t> variantPackKeys;
-        std::vector<void*> variantPackValues;
-        variantPackKeys.reserve(variantPack.size());
-        variantPackValues.reserve(variantPack.size());
-        for(const auto& [key, value] : variantPack)
-        {
-            variantPackKeys.push_back(key);
-            variantPackValues.push_back(value);
-        }
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
-                                             variantPackDesc->get(),
-                                             HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
-                                             HIPDNN_TYPE_VOID_PTR,
-                                             static_cast<int64_t>(variantPackValues.size()),
-                                             static_cast<const void*>(variantPackValues.data())),
-                                         "failed to set the variant pack data pointers.");
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(detail::hipdnnBackend()->backendSetAttribute(
-                                             variantPackDesc->get(),
-                                             HIPDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
-                                             HIPDNN_TYPE_INT64,
-                                             static_cast<int64_t>(variantPackKeys.size()),
-                                             variantPackKeys.data()),
-                                         "failed to set the variant pack unique ids.");
-
-        HIPDNN_RETURN_ON_BACKEND_FAILURE(
-            detail::hipdnnBackend()->backendSetAttribute(variantPackDesc->get(),
-                                                         HIPDNN_ATTR_VARIANT_PACK_WORKSPACE,
-                                                         HIPDNN_TYPE_VOID_PTR,
-                                                         1,
-                                                         static_cast<const void*>(&workspace)),
-            "failed to set the variant pack workspace.");
+        HIPDNN_CHECK_ERROR(
+            populateBaseVariantPackDescriptor(*variantPackDesc, variantPack, workspace));
 
         // RFC 0008 §4.3 — flatten the per-tensor shape/stride vectors and
         // publish a per-UID rank sideband. The host dispatch reconstructs
@@ -3459,9 +3511,9 @@ public:
      *        (RFC 0008).
      *
      * Setting this flag at graph construction time declares "max-shape"
-     * semantics for the per-tensor dims declared at build time: an
+     * semantics for the per-tensor shape declared at build time: an
      * `execute()` call may then re-supply shapes (and strides) per UID that
-     * fit within those declared dims, without rebuilding the graph.
+     * fit within the declared max shape, without rebuilding the graph.
      *
      * The flag round-trips through `serialize()` / `deserialize()`. Setting
      * the flag without supplying overrides at execute time is allowed and
@@ -3473,24 +3525,24 @@ public:
      *                if never called).
      * @return Reference to this Graph for method chaining.
      *
-     * @see is_dynamic_shape_enabled, execute (override overloads),
+     * @see is_override_shape_enabled, execute (override overloads),
      *      RFC 0008 §4.1, §4.2
      */
-    Graph& set_dynamic_shape_enabled(bool enabled) // NOLINT(readability-identifier-naming)
+    Graph& set_override_shape_enabled(bool enabled) // NOLINT(readability-identifier-naming)
     {
-        _isDynamicShapeEnabled = enabled;
+        _isOverrideShapeEnabled = enabled;
         return *this;
     }
 
     /**
      * @brief Whether this graph has opted into execute-time tensor-shape
      *        overrides (RFC 0008).
-     * @return The user-set value (true/false), or false if `set_dynamic_shape_enabled`
+     * @return The user-set value (true/false), or false if `set_override_shape_enabled`
      *         was never called (matching the wire default for legacy graphs).
      */
-    bool is_dynamic_shape_enabled() const // NOLINT(readability-identifier-naming)
+    bool is_override_shape_enabled() const // NOLINT(readability-identifier-naming)
     {
-        return _isDynamicShapeEnabled.value_or(false);
+        return _isOverrideShapeEnabled.value_or(false);
     }
 #endif // HIPDNN_ENABLE_SDPA
 

@@ -5,8 +5,7 @@ cmake_minimum_required(VERSION 3.25.2)
 
 find_package(hip REQUIRED)
 
-# Pull in the RFC 0008 override-execute fake-plugin target name constants
-# (Stream B → Stream C handoff per task B.6a).
+# Pull in the RFC 0008 override-execute fake-plugin target name constants.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/TestPluginTargets.cmake")
 
 # Define plugin names as variables
@@ -96,7 +95,7 @@ add_test_plugin(${TEST_KNOB_CONSTRAINT_VALIDATION_PLUGIN_NAME} TestKnobConstrain
 add_test_plugin(${TEST_INCOMPATIBLE_VERSION_PLUGIN_NAME} TestIncompatibleVersionPlugin.cpp)
 
 # RFC 0008 override-execute fake plugins (target names are published in
-# `cmake/TestPluginTargets.cmake` for Stream C consumption per B.6a).
+# `cmake/TestPluginTargets.cmake` for integration-test consumers).
 #
 # Override-implementing fake: reports `K_OVERRIDE_EXECUTE_MIN_API_VERSION`
 # and exports the optional override-execute symbol — admitted by the

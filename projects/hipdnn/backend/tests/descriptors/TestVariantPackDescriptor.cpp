@@ -5,8 +5,10 @@
 #include "TestMacros.hpp"
 #include "descriptors/VariantDescriptor.hpp"
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <vector>
 
 namespace hipdnn_backend
@@ -22,6 +24,93 @@ protected:
         ASSERT_FALSE(_descriptor.isFinalized());
     }
 };
+
+namespace
+{
+
+void setBaseVariantPackAttributes(VariantDescriptor& descriptor)
+{
+    std::vector<void*> devPtrs = {reinterpret_cast<void*>(0x1234),
+                                  reinterpret_cast<void*>(0x5678),
+                                  reinterpret_cast<void*>(0x9abc)};
+    std::vector<int64_t> uids = {1, 2, 3};
+    void* workspace = reinterpret_cast<void*>(0xdeadbeef);
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+                            HIPDNN_TYPE_VOID_PTR,
+                            static_cast<int64_t>(devPtrs.size()),
+                            static_cast<const void*>(devPtrs.data()));
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
+                            HIPDNN_TYPE_INT64,
+                            static_cast<int64_t>(uids.size()),
+                            uids.data());
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_WORKSPACE,
+                            HIPDNN_TYPE_VOID_PTR,
+                            1,
+                            static_cast<const void*>(&workspace));
+}
+
+void setOverrideVariantPackAttributes(VariantDescriptor& descriptor,
+                                      const std::vector<int64_t>& overrideUids,
+                                      const std::vector<int64_t>& overrideShapes,
+                                      const std::vector<int64_t>& overrideStrides,
+                                      const std::vector<int64_t>& overrideLengths)
+{
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS,
+                            HIPDNN_TYPE_INT64,
+                            static_cast<int64_t>(overrideUids.size()),
+                            overrideUids.data());
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES,
+                            HIPDNN_TYPE_INT64,
+                            static_cast<int64_t>(overrideShapes.size()),
+                            overrideShapes.data());
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES,
+                            HIPDNN_TYPE_INT64,
+                            static_cast<int64_t>(overrideStrides.size()),
+                            overrideStrides.data());
+
+    descriptor.setAttribute(HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_LENGTHS,
+                            HIPDNN_TYPE_INT64,
+                            static_cast<int64_t>(overrideLengths.size()),
+                            overrideLengths.data());
+}
+
+void setBaseAndOverrideVariantPackAttributes(VariantDescriptor& descriptor,
+                                             const std::vector<int64_t>& overrideUids,
+                                             const std::vector<int64_t>& overrideShapes,
+                                             const std::vector<int64_t>& overrideStrides,
+                                             const std::vector<int64_t>& overrideLengths)
+{
+    setBaseVariantPackAttributes(descriptor);
+    setOverrideVariantPackAttributes(
+        descriptor, overrideUids, overrideShapes, overrideStrides, overrideLengths);
+}
+
+void expectQueryThenGetInt64Vector(const VariantDescriptor& descriptor,
+                                   hipdnnBackendAttributeName_t attributeName,
+                                   const std::vector<int64_t>& expected)
+{
+    int64_t elementCount = -1;
+    ASSERT_NO_THROW(
+        descriptor.getAttribute(attributeName, HIPDNN_TYPE_INT64, 0, &elementCount, nullptr));
+    ASSERT_EQ(elementCount, static_cast<int64_t>(expected.size()));
+
+    std::vector<int64_t> retrieved(static_cast<size_t>(elementCount));
+    elementCount = -1;
+    ASSERT_NO_THROW(descriptor.getAttribute(attributeName,
+                                            HIPDNN_TYPE_INT64,
+                                            static_cast<int64_t>(retrieved.size()),
+                                            &elementCount,
+                                            retrieved.data()));
+    EXPECT_EQ(elementCount, static_cast<int64_t>(expected.size()));
+    EXPECT_EQ(retrieved, expected);
+}
+
+} // namespace
 
 TEST_F(TestVariantPackDescriptorWhenInitialized, ValidSetAttributes)
 {
@@ -139,6 +228,89 @@ TEST_F(TestVariantPackDescriptorWhenInitialized, InvalidFinalizeUnsetParams)
 {
     ASSERT_THROW(_descriptor.finalize(), HipdnnException);
     EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsOverrideUidLengthCountMismatch)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1, 2}, {1, 2, 3, 4}, {4, 3, 2, 1}, {4});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsDuplicateOverrideUid)
+{
+    setBaseAndOverrideVariantPackAttributes(
+        _descriptor, {1, 1}, {1, 2, 3, 4, 5, 6, 7, 8}, {8, 7, 6, 5, 4, 3, 2, 1}, {4, 4});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsOverrideUidAbsentFromBaseUids)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {4}, {1, 2, 3, 4}, {4, 3, 2, 1}, {4});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsNegativeOverrideLength)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {1}, {1}, {-1});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsZeroOverrideLength)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {1}, {1}, {0});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsOverrideLengthAboveUint32Max)
+{
+    const auto tooLarge = static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {1}, {1}, {tooLarge});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsHugeLengthSumWithoutHugeBuffers)
+{
+    const auto huge = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1, 2}, {1}, {1}, {huge, huge});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsOverrideShapesFlatCountMismatch)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {1}, {1, 1}, {2});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeRejectsOverrideStridesFlatCountMismatch)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {1, 1}, {1}, {2});
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.finalize(), HIPDNN_STATUS_BAD_PARAM);
+    EXPECT_FALSE(_descriptor.isFinalized());
+}
+
+TEST_F(TestVariantPackDescriptorWhenInitialized, FinalizeAcceptsNonPackedNonContiguousStrides)
+{
+    setBaseAndOverrideVariantPackAttributes(_descriptor, {1}, {2, 3, 4, 5}, {100, 30, 7, 2}, {4});
+
+    ASSERT_NO_THROW(_descriptor.finalize());
+    EXPECT_TRUE(_descriptor.isFinalized());
 }
 
 TEST_F(TestVariantPackDescriptorWhenInitialized, InvalidGetAttributeNotFinalized)
@@ -267,6 +439,13 @@ TEST_F(TestVariantPackDescriptorWhenFinalized, InvalidGetAttributes)
 
     ASSERT_THROW_HIPDNN_STATUS(_descriptor.getAttribute(HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
                                                         HIPDNN_TYPE_VOID_PTR,
+                                                        -1,
+                                                        &elementCount,
+                                                        retrievedDevPtrs.data()),
+                               HIPDNN_STATUS_BAD_PARAM);
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.getAttribute(HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+                                                        HIPDNN_TYPE_VOID_PTR,
                                                         retrievedDevPtrs.size(),
                                                         nullptr,
                                                         retrievedDevPtrs.data()),
@@ -387,8 +566,8 @@ TEST_F(TestVariantPackDescriptorWithOverrides, GetOverrideStridesRoundTrip)
 
 TEST_F(TestVariantPackDescriptorWithOverrides, GetOverrideLengthsRoundTripAsInt64)
 {
-    // D1 contract: OVERRIDE_LENGTHS is stored and returned as int64_t in the variant
-    // pack. Narrowing to uint32_t happens at the SDK dispatch boundary, not here.
+    // OVERRIDE_LENGTHS is stored and returned as int64_t in the variant pack.
+    // Narrowing to uint32_t happens at the SDK dispatch boundary, not here.
     std::array<int64_t, 2> retrieved{};
     int64_t elementCount = 0;
     _descriptor.getAttribute(HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_LENGTHS,
@@ -428,6 +607,45 @@ TEST_F(TestVariantPackDescriptorWithOverrides, OverrideLengthsAccessorReturnsSto
     ASSERT_EQ(uids.size(), 2u);
     EXPECT_EQ(uids[0], 1);
     EXPECT_EQ(uids[1], 2);
+}
+
+TEST_F(TestVariantPackDescriptorWithOverrides, QueryThenGetVectorAttributes)
+{
+    expectQueryThenGetInt64Vector(_descriptor,
+                                  HIPDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
+                                  std::vector<int64_t>(_uids.begin(), _uids.end()));
+    expectQueryThenGetInt64Vector(_descriptor,
+                                  HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_UNIQUE_IDS,
+                                  std::vector<int64_t>(_overrideUids.begin(), _overrideUids.end()));
+    expectQueryThenGetInt64Vector(
+        _descriptor,
+        HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_SHAPES,
+        std::vector<int64_t>(_overrideShapes.begin(), _overrideShapes.end()));
+    expectQueryThenGetInt64Vector(
+        _descriptor,
+        HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_STRIDES,
+        std::vector<int64_t>(_overrideStrides.begin(), _overrideStrides.end()));
+    expectQueryThenGetInt64Vector(
+        _descriptor,
+        HIPDNN_ATTR_VARIANT_PACK_OVERRIDE_LENGTHS,
+        std::vector<int64_t>(_overrideLengths.begin(), _overrideLengths.end()));
+}
+
+TEST_F(TestVariantPackDescriptorWithOverrides, WorkspaceAndDataPointersRejectNullOutputQueries)
+{
+    int64_t elementCount = 0;
+
+    ASSERT_THROW_HIPDNN_STATUS(_descriptor.getAttribute(HIPDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+                                                        HIPDNN_TYPE_VOID_PTR,
+                                                        0,
+                                                        &elementCount,
+                                                        nullptr),
+                               HIPDNN_STATUS_BAD_PARAM_NULL_POINTER);
+
+    ASSERT_THROW_HIPDNN_STATUS(
+        _descriptor.getAttribute(
+            HIPDNN_ATTR_VARIANT_PACK_WORKSPACE, HIPDNN_TYPE_VOID_PTR, 1, &elementCount, nullptr),
+        HIPDNN_STATUS_BAD_PARAM_NULL_POINTER);
 }
 
 TEST_F(TestVariantPackDescriptorWithOverrides, RfcWorkedExampleSliceReconstructionViaPrefixSum)

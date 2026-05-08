@@ -17,6 +17,7 @@ PluginBase::PluginBase(SharedLibrary&& lib)
 }
 
 PluginBase::PluginBase()
+    : _name("mock_plugin")
 {
     // This constructor is used for mocking purposes in tests.
 #ifndef NDEBUG
@@ -48,6 +49,8 @@ void PluginBase::resolveSymbols()
 #ifndef NDEBUG
     _initialized = true;
 #endif
+
+    _name = std::string(name());
 }
 
 std::string_view PluginBase::name() const
@@ -87,11 +90,7 @@ std::string_view PluginBase::apiVersion() const
 
 const std::string& PluginBase::cachedName() const
 {
-    if(!_cachedName.has_value())
-    {
-        _cachedName = std::string(name());
-    }
-    return *_cachedName;
+    return _name;
 }
 
 const std::optional<hipdnn_data_sdk::utilities::Version>& PluginBase::parsedApiVersion() const

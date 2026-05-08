@@ -5,14 +5,13 @@ include(GoogleTest)
 find_package(hip REQUIRED)
 find_package(Threads REQUIRED)
 
-# Pull in the override-execute fake plugin target and constant names
-# published by Stream B (RFC 0008 §B.6a). Provides:
+# Pull in the override-execute fake plugin target names
+# used by RFC 0008 dispatch tests. Provides:
 #   HIPDNN_TEST_OVERRIDE_IMPLEMENTING_PLUGIN_TARGET (target name)
 #   HIPDNN_TEST_OVERRIDE_OMITTING_PLUGIN_TARGET     (target name)
 #   HIPDNN_TEST_VERSION_LIAR_PLUGIN_TARGET          (target name)
-#   TEST_OVERRIDE_IMPLEMENTING_PLUGIN_NAME          (library name)
-#   TEST_OVERRIDE_OMITTING_PLUGIN_NAME              (library name)
-#   TEST_VERSION_LIAR_PLUGIN_NAME                   (library name)
+# The target names are also used as the library-name stems passed through
+# TEST_*_PLUGIN_NAME compile definitions below.
 include(${PROJECT_SOURCE_DIR}/tests/test_plugins/cmake/TestPluginTargets.cmake)
 
 add_executable(
@@ -103,7 +102,7 @@ target_compile_definitions(
             TEST_KNOBS_PLUGIN_NAME="${TEST_KNOBS_PLUGIN_NAME}"
             TEST_KNOB_CONSTRAINT_VALIDATION_PLUGIN_NAME="${TEST_KNOB_CONSTRAINT_VALIDATION_PLUGIN_NAME}"
             TEST_INCOMPATIBLE_VERSION_PLUGIN_NAME="${TEST_INCOMPATIBLE_VERSION_PLUGIN_NAME}"
-            # Override-execute fakes (published by Stream B via TestPluginTargets.cmake).
+            # Override-execute fake plugins.
             TEST_OVERRIDE_IMPLEMENTING_PLUGIN_NAME="${HIPDNN_TEST_OVERRIDE_IMPLEMENTING_PLUGIN_TARGET}"
             TEST_OVERRIDE_OMITTING_PLUGIN_NAME="${HIPDNN_TEST_OVERRIDE_OMITTING_PLUGIN_TARGET}"
             TEST_VERSION_LIAR_PLUGIN_NAME="${HIPDNN_TEST_VERSION_LIAR_PLUGIN_TARGET}"
@@ -125,7 +124,7 @@ add_dependencies(
     test_incomplete_api_plugin
     test_knobs_plugin
     test_knob_constraint_validation_plugin
-    # Override-execute fakes (published by Stream B via TestPluginTargets.cmake).
+    # Override-execute fake plugins.
     ${HIPDNN_TEST_OVERRIDE_IMPLEMENTING_PLUGIN_TARGET}
     ${HIPDNN_TEST_OVERRIDE_OMITTING_PLUGIN_TARGET}
     ${HIPDNN_TEST_VERSION_LIAR_PLUGIN_TARGET}

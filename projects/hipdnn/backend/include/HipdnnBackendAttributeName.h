@@ -189,7 +189,7 @@ typedef enum
     /** @brief Total number of engines available globally */
     HIPDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT = 602,
 
-    /** @brief Whether dynamic shapes are enabled for this graph */
+    /** @brief Whether dynamic shape support is enabled for this graph */
     HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED = 603,
 
     /** @brief Compute data type for the operation graph (hipdnnDataType_t, extension) */
@@ -206,6 +206,9 @@ typedef enum
 
     /** @brief Name of the operation graph (HIPDNN_TYPE_CHAR, extension) */
     HIPDNN_ATTR_OPERATIONGRAPH_NAME_EXT = 608,
+
+    /** @brief Whether execute-time override shapes are enabled for this graph */
+    HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED = 609,
 
     /** @} */
 

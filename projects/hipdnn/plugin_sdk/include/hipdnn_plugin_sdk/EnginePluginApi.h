@@ -309,7 +309,7 @@ HIPDNN_PLUGIN_NODISCARD HIPDNN_PLUGIN_EXPORT hipdnnPluginStatus_t
  * in addition to `hipdnnEnginePluginExecuteOpGraph`. Plugins that do not
  * support overrides simply omit this symbol from their dynamic library. The
  * host MAY filter plugins lacking this symbol out during applicability when
- * the graph opts in to dynamic shapes, and MUST treat a missing symbol as
+ * the graph opts in to override-shape execution, and MUST treat a missing symbol as
  * "not supported" at dispatch.
  *
  * @param[in] handle             The engine plugin handle.

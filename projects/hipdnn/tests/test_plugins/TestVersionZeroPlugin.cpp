@@ -6,8 +6,9 @@
 // `parsedApiVersion()` cache engages successfully (distinguishing this
 // case from the malformed-version plugin where the parse THROWS), but
 // the version comparison still rejects the plugin against the post-PR1
-// baseline of "1.0.0". This pins the "parsed-but-too-low" rejection path
-// as a separate code path from the malformed/unparseable rejection.
+// baseline of "1.0.0" when graph applicability requires the baseline.
+// This pins the "parsed-but-too-low" path as a separate code path from
+// malformed/unparseable rejection.
 
 #include "TestPluginCommon.hpp"
 #include "TestPluginEngineIdMap.hpp"
@@ -30,9 +31,9 @@ public:
     }
 
     /// Reports a parseable but too-low API version. Distinct from the
-    /// malformed-version plugin (which throws during parse). The host's
-    /// load-time version filter must reject this plugin before it reaches
-    /// any dispatch path.
+    /// malformed-version plugin (which throws during parse). Load-time
+    /// parsing succeeds; applicability filtering rejects this plugin for
+    /// graphs requiring the post-PR1 baseline.
     const char* getPluginApiVersion() const override
     {
         return "0.0.0";

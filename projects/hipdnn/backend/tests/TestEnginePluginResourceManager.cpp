@@ -1699,43 +1699,32 @@ TEST(TestEnginePluginResourceManager, ConstructorHandlesMultipleBadPlugins)
 //
 // These tests pin the host-side behavior of the override-aware execute path
 // without requiring real fake plugin .so files. They cover:
-//   - Test #2:  override-omitting plugin filtered out for override-flag graphs
-//               and included for non-override graphs.
-//   - Test #3:  version-liar plugin (advertises K_OVERRIDE_EXECUTE_MIN_API_VERSION
-//               but does NOT export the override symbol) returns NOT_SUPPORTED at
-//               dispatch time. RFC 0008 §4.6 safety net.
-//   - Test #6:  variant-pack lifetime safety — the dispatch wrapper consumes
-//               override vectors via const refs and does not retain pointers
-//               past the call.
-//   - Test #8:  D2 ptr-array reconstruction (RFC §4.3 worked example: 3 tensors
-//               of ranks 3, 4, 4 over a flat shape/stride buffer).
-//   - Test #9:  two override-implementing plugins both serve override-flag
-//               graphs (filter does not prematurely select).
-//   - Test #10: no-plugins-loaded graph fails with NOT_SUPPORTED for
-//               override-flag graphs (no engine matches via the filter).
-//   - Test #18: variant-pack mutation safety — the wrapper reads the override
-//               vectors exactly once at dispatch time.
-//   - Test #19: positive-selection — plugin reporting
-//               K_OVERRIDE_EXECUTE_MIN_API_VERSION is accepted by the filter for
-//               non-override graphs as well.
+//   - override-omitting plugins are filtered out for override-flag graphs and
+//     included for non-override graphs,
+//   - version-liar plugins return NOT_SUPPORTED at dispatch time,
+//   - override vectors are consumed via const refs and not retained,
+//   - per-override pointer arrays are reconstructed from flat shape/stride
+//     buffers,
+//   - multiple override-implementing plugins remain applicable, and
+//   - empty plugin sets or malformed variant packs fail before plugin dispatch.
 //
-// Tests #13/#20 (build-time `nm`-symbol checks) are out of scope for the C++
-// unit suite; they are addressed by Stream C's frontend integration tests
+// Build-time `nm` symbol checks are out of scope for the C++ unit suite; the
+// frontend integration tests cover the dlopen optional-symbol path end-to-end
 // against the override-implementing, override-omitting, and version-liar fake
-// plugins (which exercise the dlopen optional-symbol path end-to-end).
+// plugins.
 // =============================================================================
 
 namespace
 {
 
-/// Programs `mockGraphDesc.getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED, ...)`
+/// Programs `mockGraphDesc.getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED, ...)`
 /// to report `flag`. Uses the shared `SetArg4ToBool` action helper from
 /// `MockDescriptor.hpp`. Other attribute lookups remain unhandled (StrictMock
 /// would fail; NaggyMock will warn, which is the existing test convention).
 void programOverrideFlag(MockGraphDescriptor& mockGraphDesc, bool flag)
 {
     EXPECT_CALL(mockGraphDesc,
-                getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED,
+                getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED,
                              HIPDNN_TYPE_BOOLEAN,
                              1,
                              ::testing::_,
@@ -1745,10 +1734,9 @@ void programOverrideFlag(MockGraphDescriptor& mockGraphDesc, bool flag)
 
 } // namespace
 
-// Test #2 (positive half): a graph that opts into override-flag execution
-// excludes plugins that report only the post-PR1 baseline version "1.0.0"
-// (override-omitting fakes), even when those plugins would otherwise return
-// applicable engine ids.
+// A graph that opts into override-flag execution excludes plugins that report
+// only the baseline API version "1.0.0", even when those plugins would
+// otherwise return applicable engine ids.
 TEST(TestEnginePluginResourceManager, ApplicabilityFilterExcludesBaselinePluginForOverrideGraph)
 {
     auto baselinePlugin = std::make_shared<MockEnginePlugin>();
@@ -1779,8 +1767,8 @@ TEST(TestEnginePluginResourceManager, ApplicabilityFilterExcludesBaselinePluginF
     EXPECT_TRUE(engineIds.empty());
 }
 
-// Test #2 (negative half): the same baseline plugin IS included for a
-// non-override (regular) graph; the filter floors at "1.0.0".
+// The same baseline plugin is included for a non-override regular graph; the
+// filter floors at "1.0.0".
 TEST(TestEnginePluginResourceManager, ApplicabilityFilterIncludesBaselinePluginForRegularGraph)
 {
     auto baselinePlugin = std::make_shared<MockEnginePlugin>();
@@ -1811,8 +1799,8 @@ TEST(TestEnginePluginResourceManager, ApplicabilityFilterIncludesBaselinePluginF
     EXPECT_EQ(engineIds[0], 100);
 }
 
-// Test #19: a plugin reporting exactly K_OVERRIDE_EXECUTE_MIN_API_VERSION is included
-// by the filter for both override-flag and non-override graphs.
+// A plugin reporting exactly K_OVERRIDE_EXECUTE_MIN_API_VERSION is included by
+// the filter for both override-flag and non-override graphs.
 TEST(TestEnginePluginResourceManager, ApplicabilityFilterIncludesOverrideCapablePluginForBothGraphs)
 {
     auto overridePlugin = std::make_shared<MockEnginePlugin>();
@@ -1851,8 +1839,8 @@ TEST(TestEnginePluginResourceManager, ApplicabilityFilterIncludesOverrideCapable
     EXPECT_EQ(overrideIds[0], 100);
 }
 
-// Test #9: two plugins, each at K_OVERRIDE_EXECUTE_MIN_API_VERSION, both contribute
-// engines for an override-flag graph (the filter does not short-circuit).
+// Two plugins at K_OVERRIDE_EXECUTE_MIN_API_VERSION both contribute engines for
+// an override-flag graph; the filter does not short-circuit.
 TEST(TestEnginePluginResourceManager,
      ApplicabilityFilterIncludesAllOverrideCapablePluginsForOverrideGraph)
 {
@@ -1896,8 +1884,8 @@ TEST(TestEnginePluginResourceManager,
     EXPECT_EQ(idSet, (std::set<int64_t>{100, 200}));
 }
 
-// Test #10: with no plugins loaded at all, an override-flag graph yields an
-// empty applicable-engine list (no engines → caller surfaces NOT_SUPPORTED).
+// With no plugins loaded, an override-flag graph yields an empty applicable
+// engine list; the caller surfaces NOT_SUPPORTED.
 TEST(TestEnginePluginResourceManager, ApplicabilityFilterEmptyWhenNoPluginsLoaded)
 {
     std::vector<std::shared_ptr<EnginePlugin>> plugins;
@@ -1931,10 +1919,12 @@ struct DispatchHarness
     std::vector<std::shared_ptr<EnginePlugin>> pluginsList;
     std::unique_ptr<HipdnnBackendDescriptor> engineConfigWrapper;
     std::unique_ptr<HipdnnBackendDescriptor> engineWrapper;
+    std::unique_ptr<HipdnnBackendDescriptor> graphWrapper;
     std::unique_ptr<HipdnnBackendDescriptor> executionPlanWrapper;
     std::unique_ptr<HipdnnBackendDescriptor> variantWrapper;
     std::shared_ptr<MockEngineConfigDescriptor> mockEngineConfig;
     std::shared_ptr<MockEngineDescriptor> mockEngine;
+    std::shared_ptr<MockGraphDescriptor> mockGraph;
     std::shared_ptr<MockExecutionPlanDescriptor> mockExecutionPlan;
     std::shared_ptr<MockVariantDescriptor> mockVariantPack;
 };
@@ -1950,6 +1940,7 @@ DispatchHarness makeDispatchHarness(int64_t engineId,
 
     h.engineConfigWrapper = createDescriptor<MockEngineConfigDescriptor>();
     h.engineWrapper = createDescriptor<MockEngineDescriptor>();
+    h.graphWrapper = createDescriptor<MockGraphDescriptor>();
     h.executionPlanWrapper = createDescriptor<MockExecutionPlanDescriptor>();
     h.variantWrapper = createDescriptor<MockVariantDescriptor>();
 
@@ -1957,6 +1948,8 @@ DispatchHarness makeDispatchHarness(int64_t engineId,
         h.engineConfigWrapper.get());
     h.mockEngine
         = MockDescriptorUtility::asDescriptorUnsafe<MockEngineDescriptor>(h.engineWrapper.get());
+    h.mockGraph
+        = MockDescriptorUtility::asDescriptorUnsafe<MockGraphDescriptor>(h.graphWrapper.get());
     h.mockExecutionPlan = MockDescriptorUtility::asDescriptorUnsafe<MockExecutionPlanDescriptor>(
         h.executionPlanWrapper.get());
     h.mockVariantPack
@@ -1979,11 +1972,19 @@ DispatchHarness makeDispatchHarness(int64_t engineId,
     return h;
 }
 
+void programDispatchGraphOverrideFlag(DispatchHarness& h, bool flag)
+{
+    EXPECT_CALL(*h.mockExecutionPlan, getEngineConfig())
+        .WillOnce(::testing::Return(h.mockEngineConfig));
+    EXPECT_CALL(*h.mockEngineConfig, getEngine()).WillOnce(::testing::Return(h.mockEngine));
+    EXPECT_CALL(*h.mockEngine, getGraph()).WillOnce(::testing::Return(h.mockGraph));
+    programOverrideFlag(*h.mockGraph, flag);
+}
+
 } // namespace
 
-// Test #3 / #20 (host portion): a plugin that lies about its API version
-// (reports K_OVERRIDE_EXECUTE_MIN_API_VERSION but does NOT export the override symbol)
-// must trigger the dispatch-time safety net per RFC 0008 §4.6: dispatch
+// A plugin that reports K_OVERRIDE_EXECUTE_MIN_API_VERSION but does not export
+// the override symbol must trigger the dispatch-time safety net: dispatch
 // returns NOT_SUPPORTED instead of silently routing through the legacy entry.
 TEST(TestEnginePluginResourceManager, DispatchSafetyNetRejectsVersionLiarPlugin)
 {
@@ -2011,6 +2012,8 @@ TEST(TestEnginePluginResourceManager, DispatchSafetyNetRejectsVersionLiarPlugin)
     EXPECT_CALL(*h.mockVariantPack, getOverrideLengths())
         .WillOnce(::testing::ReturnRef(overrideLengths));
 
+    programDispatchGraphOverrideFlag(h, /*flag=*/true);
+
     // Version-liar: hasOverrideExecute() returns false, so dispatch must fail.
     EXPECT_CALL(*h.plugin, hasOverrideExecute()).WillOnce(::testing::Return(false));
     EXPECT_CALL(*h.plugin, executeOpGraphWithOverrides(_, _, _, _, _, _, _, _, _, _)).Times(0);
@@ -2022,12 +2025,12 @@ TEST(TestEnginePluginResourceManager, DispatchSafetyNetRejectsVersionLiarPlugin)
         HIPDNN_STATUS_NOT_SUPPORTED);
 }
 
-// Tests #6 / #8 / #18: when the variant pack carries override tensors and the
-// plugin exports the override symbol, dispatch must:
+// When the variant pack carries override tensors and the plugin exports the
+// override symbol, dispatch must:
 //   - call `executeOpGraphWithOverrides` (NOT `executeOpGraph`),
 //   - reconstruct per-UID shape/stride pointer arrays from the flat buffers
-//     (D2 worked example: 3 tensors of ranks 3, 4, 4 over a 11-element buffer),
-//   - narrow lengths from int64 to uint32 (D1),
+//     (3 tensors of ranks 3, 4, 4 over an 11-element buffer),
+//   - narrow lengths from int64 to uint32,
 //   - read each variant-pack accessor exactly once (lifetime / mutation safety).
 TEST(TestEnginePluginResourceManager, DispatchRoutesToOverrideEntryWithReconstructedPtrArrays)
 {
@@ -2078,8 +2081,8 @@ TEST(TestEnginePluginResourceManager, DispatchRoutesToOverrideEntryWithReconstru
     EXPECT_CALL(*h.mockVariantPack, getTensorIds()).WillOnce(::testing::ReturnRef(tensorIds));
     EXPECT_CALL(*h.mockVariantPack, getDataPointers()).WillOnce(::testing::ReturnRef(dataPtrs));
 
-    // Test #18 mutation-safety expectation: each accessor is read exactly once
-    // by the dispatch wrapper. WillOnce here doubles as a strict-arity check.
+    // Each accessor is read exactly once by the dispatch wrapper. WillOnce
+    // here doubles as a strict-arity check.
     EXPECT_CALL(*h.mockVariantPack, getOverrideUniqueIds())
         .WillOnce(::testing::ReturnRef(overrideUniqueIds));
     EXPECT_CALL(*h.mockVariantPack, getOverrideShapes())
@@ -2089,9 +2092,11 @@ TEST(TestEnginePluginResourceManager, DispatchRoutesToOverrideEntryWithReconstru
     EXPECT_CALL(*h.mockVariantPack, getOverrideLengths())
         .WillOnce(::testing::ReturnRef(overrideLengths));
 
+    programDispatchGraphOverrideFlag(h, /*flag=*/true);
+
     EXPECT_CALL(*h.plugin, hasOverrideExecute()).WillOnce(::testing::Return(true));
 
-    // Capture the call to verify D1 narrowing and D2 reconstruction.
+    // Capture the call to verify length narrowing and pointer reconstruction.
     EXPECT_CALL(*h.plugin,
                 executeOpGraphWithOverrides(hipdnnEnginePluginHandle_t(0xdeadbeef),
                                             hipdnnEnginePluginExecutionContext_t(0xcafebabe),
@@ -2115,8 +2120,7 @@ TEST(TestEnginePluginResourceManager, DispatchRoutesToOverrideEntryWithReconstru
                                         const int64_t* const* shapesPerUid,
                                         const int64_t* const* stridesPerUid) {
             ASSERT_EQ(numOverrides, 3u);
-            // D1: lengths narrowed to uint32 with values matching the
-            // int64 source.
+            // Lengths are narrowed to uint32 with values matching the int64 source.
             EXPECT_EQ(lengths[0], 3u);
             EXPECT_EQ(lengths[1], 4u);
             EXPECT_EQ(lengths[2], 4u);
@@ -2124,12 +2128,12 @@ TEST(TestEnginePluginResourceManager, DispatchRoutesToOverrideEntryWithReconstru
             EXPECT_EQ(uniqueIds[0], overrideUniqueIds[0]);
             EXPECT_EQ(uniqueIds[1], overrideUniqueIds[1]);
             EXPECT_EQ(uniqueIds[2], overrideUniqueIds[2]);
-            // D2: per-UID shape pointers must reference offsets {0, 3, 7}
-            // into the flat shape buffer owned by the variant pack.
+            // Per-UID shape pointers reference offsets {0, 3, 7} into the flat
+            // shape buffer owned by the variant pack.
             EXPECT_EQ(shapesPerUid[0], overrideShapes.data() + 0);
             EXPECT_EQ(shapesPerUid[1], overrideShapes.data() + 3);
             EXPECT_EQ(shapesPerUid[2], overrideShapes.data() + 7);
-            // D2: same offsets for strides.
+            // Stride pointers use the same offsets.
             EXPECT_EQ(stridesPerUid[0], overrideStrides.data() + 0);
             EXPECT_EQ(stridesPerUid[1], overrideStrides.data() + 3);
             EXPECT_EQ(stridesPerUid[2], overrideStrides.data() + 7);
@@ -2171,9 +2175,7 @@ TEST(TestEnginePluginResourceManager, DispatchRoutesToLegacyEntryWhenNoOverrides
     EXPECT_CALL(*h.mockVariantPack, getDataPointers()).WillOnce(::testing::ReturnRef(dataPtrs));
     // The dispatch reads each of the 4 override accessors exactly once up
     // front, then short-circuits to the legacy path on detecting an empty
-    // unique-id list. Pin the accessor call counts to exactly 1 so a
-    // future regression that re-reads the variant-pack accessors (e.g. a
-    // reentrant override probe) is caught here. RFC 0008 plan T-rec3.
+    // unique-id list.
     EXPECT_CALL(*h.mockVariantPack, getOverrideUniqueIds())
         .Times(1)
         .WillOnce(::testing::ReturnRef(emptyOverrides));
@@ -2231,6 +2233,8 @@ TEST(TestEnginePluginResourceManager, DispatchRejectsMismatchedOverrideLengths)
     EXPECT_CALL(*h.mockVariantPack, getOverrideLengths())
         .WillOnce(::testing::ReturnRef(overrideLengths));
 
+    programDispatchGraphOverrideFlag(h, /*flag=*/true);
+
     EXPECT_CALL(*h.plugin, executeOpGraphWithOverrides(_, _, _, _, _, _, _, _, _, _)).Times(0);
     EXPECT_CALL(*h.plugin, executeOpGraph(_, _, _, _, _)).Times(0);
 
@@ -2240,16 +2244,96 @@ TEST(TestEnginePluginResourceManager, DispatchRejectsMismatchedOverrideLengths)
         HIPDNN_STATUS_BAD_PARAM);
 }
 
+TEST(TestEnginePluginResourceManager, DispatchRejectsOverridesWhenGraphDidNotOptIn)
+{
+    auto h = makeDispatchHarness(/*engineId=*/100,
+                                 hipdnnEnginePluginHandle_t(0xdeadbeef),
+                                 hipdnnEnginePluginExecutionContext_t(0xcafebabe));
+
+    std::vector<int64_t> tensorIds{1};
+    std::vector<const void*> dataPtrs{reinterpret_cast<void*>(0x1000)};
+    std::vector<int64_t> overrideUniqueIds{1};
+    std::vector<int64_t> overrideShapes{2, 3, 4};
+    std::vector<int64_t> overrideStrides{12, 4, 1};
+    std::vector<int64_t> overrideLengths{3};
+
+    EXPECT_CALL(*h.mockVariantPack, getWorkspace())
+        .WillOnce(::testing::Return(reinterpret_cast<void*>(0x4000)));
+    EXPECT_CALL(*h.mockVariantPack, getTensorIds()).WillOnce(::testing::ReturnRef(tensorIds));
+    EXPECT_CALL(*h.mockVariantPack, getDataPointers()).WillOnce(::testing::ReturnRef(dataPtrs));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideUniqueIds())
+        .WillOnce(::testing::ReturnRef(overrideUniqueIds));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideShapes())
+        .WillOnce(::testing::ReturnRef(overrideShapes));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideStrides())
+        .WillOnce(::testing::ReturnRef(overrideStrides));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideLengths())
+        .WillOnce(::testing::ReturnRef(overrideLengths));
+
+    programDispatchGraphOverrideFlag(h, /*flag=*/false);
+
+    EXPECT_CALL(*h.plugin, hasOverrideExecute()).Times(0);
+    EXPECT_CALL(*h.plugin, executeOpGraphWithOverrides(_, _, _, _, _, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*h.plugin, executeOpGraph(_, _, _, _, _)).Times(0);
+
+    const EnginePluginResourceManager resourceManager(h.pluginManager);
+    ASSERT_THROW_HIPDNN_STATUS(
+        resourceManager.executeOpGraph(h.executionPlanWrapper.get(), h.variantWrapper.get()),
+        HIPDNN_STATUS_BAD_PARAM);
+}
+
+TEST(TestEnginePluginResourceManager, DispatchRejectsZeroOverrideLength)
+{
+    auto h = makeDispatchHarness(/*engineId=*/100,
+                                 hipdnnEnginePluginHandle_t(0xdeadbeef),
+                                 hipdnnEnginePluginExecutionContext_t(0xcafebabe));
+
+    std::vector<int64_t> tensorIds{1};
+    std::vector<const void*> dataPtrs{reinterpret_cast<void*>(0x1000)};
+    std::vector<int64_t> overrideUniqueIds{1};
+    std::vector<int64_t> overrideShapes;
+    std::vector<int64_t> overrideStrides;
+    std::vector<int64_t> overrideLengths{0};
+
+    EXPECT_CALL(*h.mockVariantPack, getWorkspace())
+        .WillOnce(::testing::Return(reinterpret_cast<void*>(0x4000)));
+    EXPECT_CALL(*h.mockVariantPack, getTensorIds()).WillOnce(::testing::ReturnRef(tensorIds));
+    EXPECT_CALL(*h.mockVariantPack, getDataPointers()).WillOnce(::testing::ReturnRef(dataPtrs));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideUniqueIds())
+        .WillOnce(::testing::ReturnRef(overrideUniqueIds));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideShapes())
+        .WillOnce(::testing::ReturnRef(overrideShapes));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideStrides())
+        .WillOnce(::testing::ReturnRef(overrideStrides));
+    EXPECT_CALL(*h.mockVariantPack, getOverrideLengths())
+        .WillOnce(::testing::ReturnRef(overrideLengths));
+
+    programDispatchGraphOverrideFlag(h, /*flag=*/true);
+
+    EXPECT_CALL(*h.plugin, hasOverrideExecute()).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*h.plugin, executeOpGraphWithOverrides(_, _, _, _, _, _, _, _, _, _)).Times(0);
+    EXPECT_CALL(*h.plugin, executeOpGraph(_, _, _, _, _)).Times(0);
+
+    const EnginePluginResourceManager resourceManager(h.pluginManager);
+    ASSERT_THROW_HIPDNN_STATUS(
+        resourceManager.executeOpGraph(h.executionPlanWrapper.get(), h.variantWrapper.get()),
+        HIPDNN_STATUS_BAD_PARAM_OUT_OF_BOUND);
+}
+
 // =============================================================================
-// `PluginBase::parsedApiVersion()` lazy-cache pinning (RFC 0008 plan T-missing #1).
+// `PluginBase` cached metadata.
 //
-// On a malformed `apiVersion()` string the parsed-version cache must engage to
-// `nullopt` and `apiVersion()` must NOT be re-invoked on subsequent reads
-// (otherwise a bad plugin would be re-parsed and re-logged in the dispatch hot
-// path). The post-PR1 implementation in `PluginCore.cpp` uses a
-// `std::optional<std::optional<Version>>` "computed yet?" sentinel; this test
-// pins both halves of that contract.
+// The parsed API version is computed once and cached. A malformed
+// `apiVersion()` string caches `nullopt`, so a bad plugin is not re-parsed and
+// re-logged in the dispatch path.
 // =============================================================================
+TEST(TestPluginBase, MockPluginCachedNameUsesDeterministicFallback)
+{
+    const MockEnginePlugin plugin;
+
+    EXPECT_EQ(plugin.cachedName(), "mock_plugin");
+}
+
 TEST(TestPluginBase, ParsedApiVersionCachesNulloptForMalformedString)
 {
     const MockEnginePlugin plugin;

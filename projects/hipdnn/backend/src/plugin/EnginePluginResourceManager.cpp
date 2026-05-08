@@ -58,13 +58,13 @@ EnginePluginShutdownRegistrar gEngineShutdownRegistrar;
 /// unsupported by the descriptor (older graph schemas predate the field). Any
 /// other failure is propagated so that real bugs (type mismatch, internal
 /// error) are not silently masked.
-bool readIsDynamicShapeEnabled(const GraphDescriptor& graphDesc)
+bool readIsOverrideShapeEnabled(const GraphDescriptor& graphDesc)
 {
     bool flag = false;
     int64_t elementCount = 0;
     try
     {
-        graphDesc.getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_DYNAMIC_SHAPE_ENABLED,
+        graphDesc.getAttribute(HIPDNN_ATTR_OPERATIONGRAPH_IS_OVERRIDE_SHAPE_ENABLED,
                                HIPDNN_TYPE_BOOLEAN,
                                1,
                                &elementCount,
@@ -106,7 +106,7 @@ const hipdnn_data_sdk::utilities::Version&
     static const hipdnn_data_sdk::utilities::Version s_sOverrideExecuteMinVersion{
         hipdnn_plugin_sdk::K_OVERRIDE_EXECUTE_MIN_API_VERSION};
 
-    if(readIsDynamicShapeEnabled(graphDesc))
+    if(readIsOverrideShapeEnabled(graphDesc))
     {
         return s_sOverrideExecuteMinVersion;
     }
@@ -679,10 +679,22 @@ void EnginePluginResourceManager::executeOpGraph(hipdnnBackendDescriptor_t execu
     const auto& overrideStridesFlat = variantPackDesc->getOverrideStrides();
     const auto& overrideLengths64 = variantPackDesc->getOverrideLengths();
 
-    const bool hasOverrides = !overrideUniqueIds.empty();
+    const bool hasOverrides = !overrideUniqueIds.empty() || !overrideShapesFlat.empty()
+                              || !overrideStridesFlat.empty() || !overrideLengths64.empty();
 
     if(hasOverrides)
     {
+        const auto engineConfig = executionPlanDesc->getEngineConfig();
+        if(engineConfig != nullptr)
+        {
+            const auto engine = engineConfig->getEngine();
+            const auto graph = engine->getGraph();
+            THROW_IF_FALSE(readIsOverrideShapeEnabled(*graph),
+                           HIPDNN_STATUS_BAD_PARAM,
+                           "Override variant pack attributes were supplied for an execution plan "
+                           "whose operation graph did not opt in to override shapes");
+        }
+
         // Sanity-check the variant-pack invariant before doing any narrowing.
         THROW_IF_NE(overrideUniqueIds.size(),
                     overrideLengths64.size(),
@@ -718,10 +730,10 @@ void EnginePluginResourceManager::executeOpGraph(hipdnnBackendDescriptor_t execu
         for(size_t i = 0; i < overrideLengths64.size(); ++i)
         {
             const auto value = overrideLengths64[i];
-            THROW_IF_TRUE(value < 0,
+            THROW_IF_TRUE(value <= 0,
                           HIPDNN_STATUS_BAD_PARAM_OUT_OF_BOUND,
                           "Override variant pack: OVERRIDE_LENGTHS for unique-id "
-                              + std::to_string(overrideUniqueIds[i]) + " is negative ("
+                              + std::to_string(overrideUniqueIds[i]) + " must be positive ("
                               + std::to_string(value) + ")");
             THROW_IF_TRUE(static_cast<uint64_t>(value) > std::numeric_limits<uint32_t>::max(),
                           HIPDNN_STATUS_BAD_PARAM_OUT_OF_BOUND,
@@ -744,7 +756,11 @@ void EnginePluginResourceManager::executeOpGraph(hipdnnBackendDescriptor_t execu
         size_t expectedFlatTotal = 0;
         for(const auto rank : overrideLengthsU32)
         {
-            expectedFlatTotal += static_cast<size_t>(rank);
+            const auto rankSize = static_cast<size_t>(rank);
+            THROW_IF_TRUE(expectedFlatTotal > std::numeric_limits<size_t>::max() - rankSize,
+                          HIPDNN_STATUS_BAD_PARAM_OUT_OF_BOUND,
+                          "Override variant pack: OVERRIDE_LENGTHS sum overflow");
+            expectedFlatTotal += rankSize;
         }
         THROW_IF_NE(overrideShapesFlat.size(),
                     expectedFlatTotal,

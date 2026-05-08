@@ -4,7 +4,7 @@
 // Fake plugin (RFC 0008): implements both the standard execute entry and
 // the override-aware execute entry, and reports an API version
 // >= K_OVERRIDE_EXECUTE_MIN_API_VERSION so that the host's applicability
-// filter admits it for graphs that opt into dynamic-shape overrides. The
+// filter admits it for graphs that opt into override-shape execution. The
 // TLS LastCallRecord (defined here via DEFINE_TEST_PLUGIN_LAST_CALL_STORAGE)
 // lets integration tests assert that the override entry was the path the
 // host selected.

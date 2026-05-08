@@ -1,9 +1,8 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier:  MIT
 
-// Frontend integration test for RFC 0008 post-review fix #1
-// (backend dispatch hardening). A plugin that reports an unparseable
-// `apiVersion` string must be rejected at load time by the host's
+// Frontend integration test for backend dispatch hardening. A plugin that
+// reports an unparseable `apiVersion` string must be rejected at load time by the host's
 // `EnginePluginManager::validateBeforeAdding` (which forces population of
 // the lazy `PluginBase::parsedApiVersion()` cache). The bad plugin is
 // caught by the existing `tryCatch` wrapper inside `loadPluginFromFile`,
@@ -22,6 +21,7 @@
 #include <hipdnn_data_sdk/utilities/Tensor.hpp>
 #include <hipdnn_frontend.hpp>
 #include <hipdnn_test_sdk/utilities/TestUtilities.hpp>
+#include <test_plugins/TestPluginCommon.hpp>
 #include <test_plugins/TestPluginConstants.hpp>
 
 #include <array>
@@ -47,7 +47,7 @@ std::shared_ptr<Graph> createSimpleReluGraph(const std::string& graphName,
                                              const std::vector<int64_t>& dims)
 {
     return hipdnn_tests::override_test_utils::buildPointwiseReluGraph(
-        graphName, dims, /*strides=*/{}, /*dynamicShapeEnabled=*/false);
+        graphName, dims, /*strides=*/{}, /*overrideShapeEnabled=*/false);
 }
 
 class IntegrationMalformedVersionPlugin : public ::testing::Test
@@ -134,13 +134,11 @@ TEST_F(IntegrationMalformedVersionPlugin, BadPluginLoadedAloneDoesNotCrashCreate
     ASSERT_EQ(hipdnnCreate(&_handle), HIPDNN_STATUS_SUCCESS);
 }
 
-/// RFC 0008 plan T-missing #2: the version-zero fake reports a
-/// parseable but too-low API version ("0.0.0"). Distinct from the malformed
-/// fake — `parsedApiVersion()` succeeds and caches the parsed value, but the
-/// version comparison against the post-PR1 baseline rejects it. Loading it
-/// alongside a well-formed plugin must not crash dispatch and must leave the
-/// well-formed plugin available to serve the graph (parsed-but-too-low
-/// rejection path is a quiet filter, not a fault).
+/// The version-zero fake reports a parseable but too-low API version ("0.0.0").
+/// Distinct from the malformed fake, `parsedApiVersion()` succeeds and caches
+/// the parsed value, but the version comparison against the plugin API baseline
+/// rejects it. Loading it alongside a well-formed plugin must not crash dispatch
+/// and must leave the well-formed plugin available to serve the graph.
 TEST_F(IntegrationMalformedVersionPlugin,
        VersionZeroPluginLoadedAlongsideGoodPluginDoesNotCrashDispatch)
 {
@@ -189,3 +187,46 @@ TEST_F(IntegrationMalformedVersionPlugin, VersionZeroPluginLoadedAloneDoesNotCra
         HIPDNN_STATUS_SUCCESS);
     ASSERT_EQ(hipdnnCreate(&_handle), HIPDNN_STATUS_SUCCESS);
 }
+
+#ifdef HIPDNN_ENABLE_SDPA
+TEST_F(IntegrationMalformedVersionPlugin,
+       VersionLiarPluginRejectsOverrideExecuteWithoutLegacyFallback)
+{
+    const auto& liarPath = hipdnn_tests::plugin_constants::testVersionLiarPluginPath();
+    const std::array<const char*, 1> paths = {liarPath.c_str()};
+
+    ASSERT_EQ(
+        hipdnnSetEnginePluginPaths_ext(paths.size(), paths.data(), HIPDNN_PLUGIN_LOADING_ABSOLUTE),
+        HIPDNN_STATUS_SUCCESS);
+    ASSERT_EQ(hipdnnCreate(&_handle), HIPDNN_STATUS_SUCCESS);
+
+    const std::vector<int64_t> dims = {1, 3, 4, 4};
+    Tensor<float> xTensor(dims);
+    Tensor<float> yTensor(dims);
+    xTensor.fillWithValue(1.0F);
+    yTensor.fillWithValue(0.0F);
+
+    auto graph = hipdnn_tests::override_test_utils::buildPointwiseReluGraph(
+        "VersionLiar_OverrideExecute", dims, /*strides=*/{}, /*overrideShapeEnabled=*/true);
+    hipdnn_tests::override_test_utils::compileGraph(graph, _handle);
+
+    std::unordered_map<int64_t, void*> variantPack;
+    variantPack[1] = xTensor.memory().deviceData();
+    variantPack[2] = yTensor.memory().deviceData();
+
+    resetLastCallRecordIfLoaded(liarPath, "VersionLiar");
+    const std::vector<int64_t> overrideUids = {1};
+    const std::vector<std::vector<int64_t>> overrideShapes = {{1, 3, 2, 2}};
+    const std::vector<std::vector<int64_t>> overrideStrides = {{12, 4, 2, 1}};
+
+    auto result = graph->execute(
+        _handle, variantPack, nullptr, overrideUids, overrideShapes, overrideStrides);
+    EXPECT_NE(result.code, ErrorCode::OK)
+        << "Version-liar plugin must reject override execute when the optional symbol is absent.";
+
+    const auto* record = getLastCallRecordIfLoaded(liarPath, "VersionLiar");
+    ASSERT_NE(record, nullptr);
+    EXPECT_EQ(record->whichEntry, TestPluginExecuteEntry::NONE)
+        << "Missing override symbol must not fall back to legacy execute.";
+}
+#endif
