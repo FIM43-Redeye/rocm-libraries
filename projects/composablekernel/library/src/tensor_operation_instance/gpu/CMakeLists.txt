@@ -144,7 +144,14 @@ function(add_instance_library INSTANCE_NAME)
     message(DEBUG "remaining instances: ${ARGN}")
     #only continue if there are some source files left on the list
     if(ARGN)
-        set(INST_OBJ)
+        # Bucket sources by their effective per-source INST_TARGETS tuple.
+        # Each bucket becomes one OBJECT library with HIP_ARCHITECTURES set
+        # honestly, so the HIP language driver only emits --offload-arch flags
+        # for arches the source actually targets. (Fixes #7019: the previous
+        # set_source_files_properties COMPILE_FLAGS approach appended duplicate
+        # flags to the driver's --offload-arch list rather than replacing it,
+        # so every source compiled for every arch in CMAKE_HIP_ARCHITECTURES.)
+        set(_bucket_keys)
         foreach(source IN LISTS ARGN)
             get_filename_component(source_name ${source} NAME)
 
@@ -174,16 +181,62 @@ function(add_instance_library INSTANCE_NAME)
             if(source_name MATCHES "gemm_wmma_universal" AND source_name MATCHES "f8")
                 list(FILTER INST_TARGETS INCLUDE REGEX "gfx12")
             endif()
-            set(offload_targets)
-            foreach(target IN LISTS INST_TARGETS)
-                string(APPEND offload_targets "--offload-arch=${target} ")
-            endforeach()
-            set_source_files_properties(${source} PROPERTIES COMPILE_FLAGS ${offload_targets})
-            list(APPEND INST_OBJ ${source})
-        endforeach()
-        add_library(${INSTANCE_NAME} OBJECT ${INST_OBJ})
 
-        # Allow comparing floating points directly in order to check sentinel values
+            # If a source survived earlier filtering but ended up with no
+            # supported arches, skip it -- there is no bucket to put it in.
+            if(NOT INST_TARGETS)
+                message(DEBUG "  [${INSTANCE_NAME}] dropping ${source_name}: no supported arches")
+                continue()
+            endif()
+
+            # Stable opaque key for this bucket. Arch names contain ':' and
+            # '+'/'-' (e.g. gfx906:xnack-) which aren't safe in CMake variable
+            # names, so hash them rather than using the join directly.
+            list(SORT INST_TARGETS)
+            string(SHA1 _key "${INST_TARGETS}")
+            string(SUBSTRING ${_key} 0 12 _key)
+            list(APPEND _bucket_keys ${_key})
+            list(APPEND _bucket_${_key}_sources ${source})
+            set(_bucket_${_key}_arches "${INST_TARGETS}")
+        endforeach()
+        list(REMOVE_DUPLICATES _bucket_keys)
+
+        # Per-bucket OBJECT libraries with honest HIP_ARCHITECTURES.
+        set(_obj_exprs)
+        set(_sub_targets)
+        set(_idx 0)
+        foreach(_key IN LISTS _bucket_keys)
+            math(EXPR _idx "${_idx} + 1")
+            set(_sub ${INSTANCE_NAME}_bucket${_idx})
+            add_library(${_sub} OBJECT ${_bucket_${_key}_sources})
+            set_target_properties(${_sub} PROPERTIES
+                HIP_ARCHITECTURES "${_bucket_${_key}_arches}"
+                POSITION_INDEPENDENT_CODE ON)
+            message(DEBUG
+                "  [${INSTANCE_NAME}] bucket${_idx} -> arches=${_bucket_${_key}_arches}")
+            list(APPEND _obj_exprs $<TARGET_OBJECTS:${_sub}>)
+            list(APPEND _sub_targets ${_sub})
+        endforeach()
+
+        # Apply common per-target options to every bucket. (These were
+        # previously applied once to the single ${INSTANCE_NAME} OBJECT lib;
+        # now they apply per bucket since ${INSTANCE_NAME} is just an
+        # INTERFACE wrapper.)
+        foreach(_sub IN LISTS _sub_targets)
+            target_compile_features(${_sub} PUBLIC)
+            if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+                target_compile_options(${_sub} PRIVATE -gsplit-dwarf)
+            endif()
+            clang_tidy_check(${_sub})
+        endforeach()
+        if(NOT DISABLE_OFFLOAD_COMPRESS AND CXX_COMPILER_SUPPORTS_OFFLOAD_COMPRESS)
+            message(DEBUG "Adding --offload-compress flag for ${INSTANCE_NAME}")
+            foreach(_sub IN LISTS _sub_targets)
+                target_compile_options(${_sub} PRIVATE --offload-compress)
+            endforeach()
+        endif()
+
+        # MHA special case: FMHA-specific compile options apply to all buckets.
         if(${INSTANCE_NAME} STREQUAL "device_mha_instance")
             if(NOT DEFINED FMHA_FWD_FAST_EXP2)
                 set(FMHA_FWD_FAST_EXP2 true)
@@ -196,24 +249,22 @@ function(add_instance_library INSTANCE_NAME)
             list(APPEND FMHA_COMPILE_OPTIONS -Wno-float-equal)
             list(APPEND FMHA_COMPILE_OPTIONS -DCK_TILE_FMHA_FWD_SPLITKV_API=1)
             list(APPEND FMHA_COMPILE_OPTIONS -DCK_TILE_FMHA_FWD_APPENDKV_API=1)
-            target_compile_options(device_mha_instance PRIVATE ${FMHA_COMPILE_OPTIONS})
+            foreach(_sub IN LISTS _sub_targets)
+                target_compile_options(${_sub} PRIVATE ${FMHA_COMPILE_OPTIONS})
+            endforeach()
         endif()
 
-        target_compile_features(${INSTANCE_NAME} PUBLIC)
+        # Public INTERFACE wrapper preserves the existing ${INSTANCE_NAME}
+        # public API (tests, profiler, and the `instances` custom target all
+        # reference targets by this name). Carries $<TARGET_OBJECTS:> exprs in
+        # INTERFACE_SOURCES so target_link_libraries() into the wrapper
+        # propagates the bucket objects to the consumer. add_dependencies
+        # ensures `add_custom_target(... DEPENDS wrapper)` triggers the
+        # underlying OBJECT-lib builds (INTERFACE libs have no build artifact).
+        add_library(${INSTANCE_NAME} INTERFACE)
+        target_sources(${INSTANCE_NAME} INTERFACE ${_obj_exprs})
+        add_dependencies(${INSTANCE_NAME} ${_sub_targets})
 
-        # splits debug information into separate .dwo files to reduce debug section size
-        if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-            target_compile_options(${INSTANCE_NAME} PRIVATE -gsplit-dwarf)
-        endif()
-
-        # flags to compress the library
-        if(NOT DISABLE_OFFLOAD_COMPRESS AND CXX_COMPILER_SUPPORTS_OFFLOAD_COMPRESS)
-            message(DEBUG "Adding --offload-compress flag for ${INSTANCE_NAME}")
-            target_compile_options(${INSTANCE_NAME} PRIVATE --offload-compress)
-        endif()
-
-        set_target_properties(${INSTANCE_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-        clang_tidy_check(${INSTANCE_NAME})
         set(result 0)
         message(DEBUG "add_instance_library ${INSTANCE_NAME}")
     else()
@@ -366,18 +417,26 @@ FOREACH(subdir_path ${dir_list})
             get_filename_component(target_dir ${subdir_path} NAME)
             add_subdirectory(${target_dir})
             if (TARGET device_${target_dir}_instance)
+                # device_${target_dir}_instance is now an INTERFACE wrapper
+                # carrying per-arch-bucket $<TARGET_OBJECTS:> exprs in
+                # INTERFACE_SOURCES. Pull them back out for embedding in the
+                # aggregator libraries below -- preserves the existing
+                # add_library(device_*_operations ${CK_DEVICE_*_INSTANCES})
+                # construction unchanged.
+                get_property(_inst_objs TARGET device_${target_dir}_instance
+                    PROPERTY INTERFACE_SOURCES)
                 if("${cmake_instance}" MATCHES "gemm")
-                    list(APPEND CK_DEVICE_GEMM_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_GEMM_INSTANCES ${_inst_objs})
                 elseif("${cmake_instance}" MATCHES "conv")
-                    list(APPEND CK_DEVICE_CONV_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_CONV_INSTANCES ${_inst_objs})
                 elseif("${cmake_instance}" MATCHES "mha")
-                    list(APPEND CK_DEVICE_MHA_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_MHA_INSTANCES ${_inst_objs})
                 elseif("${cmake_instance}" MATCHES "contr")
-                    list(APPEND CK_DEVICE_CONTRACTION_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_CONTRACTION_INSTANCES ${_inst_objs})
                 elseif("${cmake_instance}" MATCHES "reduce")
-                    list(APPEND CK_DEVICE_REDUCTION_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_REDUCTION_INSTANCES ${_inst_objs})
                 else()
-                    list(APPEND CK_DEVICE_OTHER_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
+                    list(APPEND CK_DEVICE_OTHER_INSTANCES ${_inst_objs})
                 endif()
                 message(DEBUG "add_instance_directory ${subdir_path}")
             endif()
